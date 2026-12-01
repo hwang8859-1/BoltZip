@@ -4,15 +4,74 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-APP_VERSION="0.9.3"
-APP_BUILD="12"
+APP_ONLY=0
+REGISTER_LOCAL=1
+for arg in "$@"; do
+    case "$arg" in
+        --app-only) APP_ONLY=1 ;;
+        --no-register) REGISTER_LOCAL=0 ;;
+        -h|--help)
+            echo "Usage: ./Scripts/build_app.sh [--app-only] [--no-register]"
+            echo "Full release packaging requires a clean Git checkout."
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown argument: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [ "$APP_ONLY" -eq 0 ]; then
+    if [ "$(git rev-parse --show-toplevel 2>/dev/null || true)" != "$ROOT_DIR" ]; then
+        echo "Error: Release packaging requires a Git checkout. Use --app-only to build from a source archive." >&2
+        exit 1
+    fi
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        echo "Error: Commit tracked changes before packaging a release. Use --app-only for local builds." >&2
+        exit 1
+    fi
+    SOURCE_REV="$(git rev-parse --verify HEAD)"
+    if [ -n "$(git ls-tree --name-only "$SOURCE_REV" -- .workbuddy design doc marketing dist)" ]; then
+        echo "Error: Release source contains tracked local-only directories." >&2
+        exit 1
+    fi
+fi
+
+VERSION_FILE="$ROOT_DIR/Sources/BoltZipCore/Models/BoltZipVersion.swift"
+APP_VERSION="$(sed -n 's/.*public static let current = "\([^"]*\)".*/\1/p' "$VERSION_FILE" | head -n 1)"
+APP_BUILD="$(sed -n 's/.*public static let build = "\([^"]*\)".*/\1/p' "$VERSION_FILE" | head -n 1)"
+if [ -z "$APP_VERSION" ] || [ -z "$APP_BUILD" ]; then
+    echo "Error: Failed to read BoltZipVersion from $VERSION_FILE" >&2
+    exit 1
+fi
 MIN_MACOS="12.0"
 VENDOR_LIB_DIR="$ROOT_DIR/Vendor/Compression/lib"
+SEVEN_ZIP_DIR="$ROOT_DIR/Vendor/SevenZip"
+
+for arch in arm64 x86_64; do
+    lipo "$SEVEN_ZIP_DIR/7zz" -verify_arch "$arch"
+done
+(
+    cd "$SEVEN_ZIP_DIR"
+    shasum -a 256 --check 7zz.sha256
+)
 
 if [ ! -f "$VENDOR_LIB_DIR/libzstd.a" ] || [ ! -f "$VENDOR_LIB_DIR/liblzma.a" ] || [ ! -f "$VENDOR_LIB_DIR/liblz4.a" ] || [ ! -f "$VENDOR_LIB_DIR/libarchive.a" ]; then
-    echo "==> Building universal compression static libraries (arm64 + x86_64)..."
+    echo "==> Building Universal (arm64 + x86_64) compression static libraries..."
     "$ROOT_DIR/Scripts/build_universal_deps.sh"
 fi
+
+BUNDLE_RESOURCES="$ROOT_DIR/Scripts/BundleResources"
+
+render_bundle_plist() {
+    local bundle="$1"
+    local output="$2"
+    sed -e "s|@APP_VERSION@|$APP_VERSION|g" \
+        -e "s|@APP_BUILD@|$APP_BUILD|g" \
+        -e "s|@MIN_MACOS@|$MIN_MACOS|g" \
+        "$BUNDLE_RESOURCES/$bundle/Info.plist" > "$output"
+}
 
 echo "==> Building BoltZipApp and boltzip CLI (release, Universal arm64 + x86_64, minOS $MIN_MACOS)..."
 swift build -c release --arch arm64 --arch x86_64
@@ -22,338 +81,108 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/BoltZip.app"
 CONTENTS="$APP_DIR/Contents"
 APPEX_DIR="$CONTENTS/PlugIns/BoltZipFinderSync.appex"
+DOCK_PLUGIN_DIR="$CONTENTS/PlugIns/BoltZipDockTile.plugin"
 
 rm -rf "$APP_DIR"
-mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/showcase" "$CONTENTS/Helpers" "$APPEX_DIR/Contents/MacOS"
+mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/showcase" "$CONTENTS/Helpers" "$APPEX_DIR/Contents/MacOS" "$DOCK_PLUGIN_DIR/Contents/MacOS"
 
 cp "$BIN_DIR/BoltZipApp" "$CONTENTS/MacOS/BoltZipApp"
 cp "$BIN_DIR/boltzip" "$CONTENTS/Helpers/boltzip"
+cp "$SEVEN_ZIP_DIR/7zz" "$CONTENTS/Helpers/7zz"
+mkdir -p "$CONTENTS/Resources/Licenses/7-Zip"
+cp "$SEVEN_ZIP_DIR/License.txt" "$SEVEN_ZIP_DIR/LGPL-2.1.txt" "$SEVEN_ZIP_DIR/UPSTREAM.txt" "$CONTENTS/Resources/Licenses/7-Zip/"
 cp -R "$ROOT_DIR/showcase/." "$CONTENTS/Resources/showcase/"
+
+# Strip local symbols only in the shipped copies, keeping the build products and matching dSYMs.
+xcrun strip -x "$CONTENTS/MacOS/BoltZipApp" "$CONTENTS/Helpers/boltzip"
 
 echo "==> Building BoltZipFinderSync.appex (Universal arm64 + x86_64, minOS $MIN_MACOS)..."
 SDK_PATH="$(xcrun --show-sdk-path)"
-TMP_APPEX_ARM64="$(mktemp "${TMPDIR:-/tmp}/BoltZipFinderSync-arm64.XXXXXX")"
-TMP_APPEX_X86_64="$(mktemp "${TMPDIR:-/tmp}/BoltZipFinderSync-x86_64.XXXXXX")"
-trap 'rm -f "$TMP_APPEX_ARM64" "$TMP_APPEX_X86_64"' EXIT
 
+BUILD_COMPONENTS="$(mktemp -d "${TMPDIR:-/tmp}/boltzip-components.XXXXXX")"
+trap 'rm -rf "$BUILD_COMPONENTS"' EXIT
+for arch in arm64 x86_64; do
+    swiftc -O -parse-as-library \
+        -target "$arch-apple-macosx$MIN_MACOS" \
+        -sdk "$SDK_PATH" \
+        -framework Foundation -framework AppKit -framework FinderSync \
+        -Xlinker -e -Xlinker _NSExtensionMain \
+        "$ROOT_DIR/Sources/BoltZipFinderSync/FinderSync.swift" \
+        -o "$BUILD_COMPONENTS/FinderSync-$arch"
+done
+lipo -create "$BUILD_COMPONENTS/FinderSync-arm64" "$BUILD_COMPONENTS/FinderSync-x86_64" \
+    -output "$APPEX_DIR/Contents/MacOS/BoltZipFinderSync"
+
+render_bundle_plist "BoltZipFinderSync" "$APPEX_DIR/Contents/Info.plist"
+
+echo "==> Building BoltZip Dock tile plug-in..."
+xcrun clang -O2 -fobjc-arc -bundle -arch arm64 -arch x86_64 -mmacosx-version-min="$MIN_MACOS" \
+    -isysroot "$SDK_PATH" -framework AppKit \
+    "$ROOT_DIR/Sources/BoltZipDockTile/BoltZipDockTile.m" \
+    -o "$DOCK_PLUGIN_DIR/Contents/MacOS/BoltZipDockTile"
+
+render_bundle_plist "BoltZipDockTile" "$DOCK_PLUGIN_DIR/Contents/Info.plist"
+
+echo "==> Generating bundle localization resources (.lproj)..."
+for lang in zh-Hans zh-Hant en ja; do
+    mkdir -p "$CONTENTS/Resources/${lang}.lproj" "$APPEX_DIR/Contents/Resources/${lang}.lproj"
+    cp "$BUNDLE_RESOURCES/BoltZipFinderSync/${lang}.lproj/Localizable.strings" "$APPEX_DIR/Contents/Resources/${lang}.lproj/"
+done
+
+echo "==> Generating macOS AppIcon and per-format Document icons (.icns)..."
+ICON_GEN_BIN="$DIST_DIR/bolt-icongen"
+HOST_ARCH="$(uname -m)"
+rm -f "$ICON_GEN_BIN"
 swiftc -O -parse-as-library \
-    -target "arm64-apple-macosx$MIN_MACOS" \
+    -target "$HOST_ARCH-apple-macosx$MIN_MACOS" \
     -sdk "$SDK_PATH" \
-    -framework Foundation -framework AppKit -framework FinderSync \
-    -Xlinker -e -Xlinker _NSExtensionMain \
-    "$ROOT_DIR/Sources/BoltZipFinderSync/FinderSync.swift" \
-    -o "$TMP_APPEX_ARM64"
+    "$ROOT_DIR/Sources/BoltZipCore/Icons/"*.swift \
+    "$ROOT_DIR/Scripts/generate_icon.swift" \
+    "$ROOT_DIR/Scripts/IconResourceCompression.swift" \
+    -framework AppKit -framework CoreGraphics \
+    -o "$ICON_GEN_BIN"
+"$ICON_GEN_BIN" --resources "$CONTENTS/Resources"
 
-swiftc -O -parse-as-library \
-    -target "x86_64-apple-macosx$MIN_MACOS" \
-    -sdk "$SDK_PATH" \
-    -framework Foundation -framework AppKit -framework FinderSync \
-    -Xlinker -e -Xlinker _NSExtensionMain \
-    "$ROOT_DIR/Sources/BoltZipFinderSync/FinderSync.swift" \
-    -o "$TMP_APPEX_X86_64"
+render_bundle_plist "BoltZipApp" "$CONTENTS/Info.plist"
 
-lipo -create "$TMP_APPEX_ARM64" "$TMP_APPEX_X86_64" -output "$APPEX_DIR/Contents/MacOS/BoltZipFinderSync"
+echo "==> Versioning document icon resources by content..."
+"$ICON_GEN_BIN" --version-document-icons "$CONTENTS/Resources" "$CONTENTS/Info.plist"
+rm -f "$ICON_GEN_BIN"
 
-cat <<APPEX_PLIST > "$APPEX_DIR/Contents/Info.plist"
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
-    <key>CFBundleDisplayName</key>
-    <string>Bolt</string>
-    <key>CFBundleExecutable</key>
-    <string>BoltZipFinderSync</string>
-    <key>CFBundleIdentifier</key>
-    <string>dev.boltzip.macos.FinderSync</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>Bolt</string>
-    <key>CFBundlePackageType</key>
-    <string>XPC!</string>
-    <key>CFBundleShortVersionString</key>
-    <string>$APP_VERSION</string>
-    <key>CFBundleVersion</key>
-    <string>$APP_BUILD</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>$MIN_MACOS</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-    <key>NSExtension</key>
-    <dict>
-        <key>NSExtensionAttributes</key>
-        <dict/>
-        <key>NSExtensionPointIdentifier</key>
-        <string>com.apple.FinderSync</string>
-        <key>NSExtensionPrincipalClass</key>
-        <string>FinderSync</string>
-    </dict>
-</dict>
-</plist>
-APPEX_PLIST
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+NOTARY_PROFILE="${BOLTZIP_NOTARY_PROFILE:-}"
 
-echo "==> Generating macOS AppIcon.icns..."
-ICONSET_DIR="$DIST_DIR/AppIcon.iconset"
-rm -rf "$ICONSET_DIR"
-swift "$ROOT_DIR/Scripts/generate_icon.swift" "$ICONSET_DIR"
-iconutil -c icns "$ICONSET_DIR" -o "$CONTENTS/Resources/AppIcon.icns"
-rm -rf "$ICONSET_DIR"
+echo "==> Code signing helpers, FinderSync.appex, and BoltZip.app (identity: $SIGN_IDENTITY)..."
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    codesign --force --sign - "$CONTENTS/Helpers/boltzip"
+    codesign --force --sign - "$CONTENTS/Helpers/7zz"
+    codesign --force --sign - --entitlements "$ROOT_DIR/Sources/BoltZipFinderSync/FinderSync.entitlements" "$APPEX_DIR"
+    codesign --force --sign - "$DOCK_PLUGIN_DIR"
+    codesign --force --sign - "$APP_DIR"
+else
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$CONTENTS/Helpers/boltzip"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$CONTENTS/Helpers/7zz"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --entitlements "$ROOT_DIR/Sources/BoltZipFinderSync/FinderSync.entitlements" "$APPEX_DIR"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$DOCK_PLUGIN_DIR"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+fi
 
-cat <<PLIST > "$CONTENTS/Info.plist"
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
-    <key>CFBundleExecutable</key>
-    <string>BoltZipApp</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIdentifier</key>
-    <string>dev.boltzip.macos</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>BoltZip</string>
-    <key>CFBundleDisplayName</key>
-    <string>BoltZip</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>$APP_VERSION</string>
-    <key>CFBundleVersion</key>
-    <string>$APP_BUILD</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>$MIN_MACOS</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key>
-            <string>dev.boltzip.macos.url</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>boltzip</string>
-            </array>
-        </dict>
-    </array>
-    <key>CFBundleDocumentTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>Archive File</string>
-            <key>CFBundleTypeRole</key>
-            <string>Editor</string>
-            <key>LSHandlerRank</key>
-            <string>Alternate</string>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>zip</string>
-                <string>zipx</string>
-                <string>z01</string>
-                <string>rar</string>
-                <string>r00</string>
-                <string>7z</string>
-                <string>tar</string>
-                <string>gz</string>
-                <string>tgz</string>
-                <string>zst</string>
-                <string>zstd</string>
-                <string>tzst</string>
-                <string>xz</string>
-                <string>txz</string>
-                <string>lzma</string>
-                <string>bz2</string>
-                <string>tbz2</string>
-                <string>tbz</string>
-                <string>lz4</string>
-                <string>tlz4</string>
-                <string>iso</string>
-                <string>cab</string>
-                <string>xar</string>
-            </array>
-        </dict>
-    </array>
-    <key>UTImportedTypeDeclarations</key>
-    <array>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>com.rarlab.rar-archive</string>
-            <key>UTTypeDescription</key>
-            <string>RAR Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>rar</string>
-                    <string>r00</string>
-                    <string>r01</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>org.7-zip.7-zip-archive</string>
-            <key>UTTypeDescription</key>
-            <string>7-Zip Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>7z</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>com.facebook.zstandard-archive</string>
-            <key>UTTypeDescription</key>
-            <string>Zstandard Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>zst</string>
-                    <string>zstd</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>com.facebook.zstandard-tar-archive</string>
-            <key>UTTypeDescription</key>
-            <string>TAR + Zstandard Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>tzst</string>
-                    <string>tar.zst</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>org.tukaani.xz-archive</string>
-            <key>UTTypeDescription</key>
-            <string>XZ / LZMA Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>xz</string>
-                    <string>lzma</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>org.tukaani.tar-xz-archive</string>
-            <key>UTTypeDescription</key>
-            <string>TAR + XZ Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>txz</string>
-                    <string>tar.xz</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>org.lz4.lz4-archive</string>
-            <key>UTTypeDescription</key>
-            <string>LZ4 Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>lz4</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>public.lz4-tar-archive</string>
-            <key>UTTypeDescription</key>
-            <string>TAR + LZ4 Archive</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>tlz4</string>
-                    <string>tar.lz4</string>
-                </array>
-            </dict>
-        </dict>
-    </array>
-</dict>
-</plist>
-PLIST
+if [ "$REGISTER_LOCAL" -eq 1 ]; then
+    echo "==> Registering BoltZip.app and FinderSync extension..."
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
+    pluginkit -a "$APPEX_DIR" || true
+    pluginkit -e use -i dev.boltzip.macos.FinderSync || true
 
-echo "==> Ad-hoc code signing helpers, FinderSync.appex, and BoltZip.app..."
-codesign --force --sign - "$CONTENTS/Helpers/boltzip"
-codesign --force --sign - --entitlements "$ROOT_DIR/Sources/BoltZipFinderSync/FinderSync.entitlements" "$APPEX_DIR"
-codesign --force --sign - "$APP_DIR"
+    # Clean up legacy Services workflows so BoltZip only appears in top-level "Bolt >"
+    if [ -d "$HOME/Library/Services" ]; then
+        find "$HOME/Library/Services" -maxdepth 1 -name "BoltZip*.workflow" -exec rm -rf {} + 2>/dev/null || true
+        /System/Library/CoreServices/pbs -update || true
+    fi
+fi
 
-echo "==> Registering BoltZip.app and FinderSync extension..."
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
-pluginkit -a "$APPEX_DIR" || true
-pluginkit -e use -i dev.boltzip.macos.FinderSync || true
-
-# Clean up legacy Services workflows so BoltZip only appears in top-level "Bolt >"
-if [ -d "$HOME/Library/Services" ]; then
-    find "$HOME/Library/Services" -maxdepth 1 -name "BoltZip*.workflow" -exec rm -rf {} + 2>/dev/null || true
-    /System/Library/CoreServices/pbs -update || true
+if [ "$APP_ONLY" -eq 1 ]; then
+    echo "==> Done! App bundle created at: $APP_DIR"
+    exit 0
 fi
 
 RELEASE_DMG="$DIST_DIR/BoltZip-${APP_VERSION}-macOS-universal.dmg"
@@ -368,29 +197,21 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$RELEASE_ZIP"
 echo "==> Creating drag-to-Applications installer DMG ($RELEASE_DMG)..."
 "$ROOT_DIR/Scripts/create_dmg.sh" "$APP_DIR" "$RELEASE_DMG" "BoltZip" "v${APP_VERSION} · Universal"
 
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
-    echo "==> Creating clean source archives from git HEAD ($APP_VERSION)..."
-    git archive --format=tar.gz --prefix="BoltZip-${APP_VERSION}/" -o "$SOURCE_TAR" HEAD
-    git archive --format=zip --prefix="BoltZip-${APP_VERSION}/" -o "$SOURCE_ZIP" HEAD
-else
-    echo "==> Creating clean source archives from workspace ($APP_VERSION)..."
-    STAGE_SRC="$(mktemp -d "${TMPDIR:-/tmp}/BoltZip-src.XXXXXX")"
-    trap 'rm -f "$TMP_APPEX_ARM64" "$TMP_APPEX_X86_64"; rm -rf "$STAGE_SRC"' EXIT
-    mkdir -p "$STAGE_SRC/BoltZip-${APP_VERSION}"
-    COPYFILE_DISABLE=1 rsync -a \
-        --exclude='.git' \
-        --exclude='.build' \
-        --exclude='.swiftpm' \
-        --exclude='DerivedData' \
-        --exclude='dist' \
-        --exclude='.workbuddy' \
-        --exclude='marketing' \
-        --exclude='.DS_Store' \
-        --exclude='._*' \
-        "$ROOT_DIR/" "$STAGE_SRC/BoltZip-${APP_VERSION}/"
-    COPYFILE_DISABLE=1 tar -czf "$SOURCE_TAR" -C "$STAGE_SRC" "BoltZip-${APP_VERSION}"
-    ditto -c -k --sequesterRsrc --keepParent "$STAGE_SRC/BoltZip-${APP_VERSION}" "$SOURCE_ZIP"
+if [ "$SIGN_IDENTITY" != "-" ]; then
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$RELEASE_DMG"
+    if [ -n "$NOTARY_PROFILE" ]; then
+        echo "==> Submitting DMG for Apple notarization (profile: $NOTARY_PROFILE)..."
+        xcrun notarytool submit "$RELEASE_DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+        xcrun stapler staple "$APP_DIR"
+        xcrun stapler staple "$RELEASE_DMG"
+        rm -f "$RELEASE_ZIP"
+        ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$RELEASE_ZIP"
+    fi
 fi
+
+echo "==> Creating source archives from Git commit $SOURCE_REV ($APP_VERSION)..."
+git archive --format=tar.gz --prefix="BoltZip-${APP_VERSION}/" -o "$SOURCE_TAR" "$SOURCE_REV"
+git archive --format=zip --prefix="BoltZip-${APP_VERSION}/" -o "$SOURCE_ZIP" "$SOURCE_REV"
 
 (
     cd "$DIST_DIR"

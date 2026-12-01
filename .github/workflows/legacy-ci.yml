@@ -1,0 +1,26 @@
+name: Compatibility Build & Test
+
+on:
+  push:
+    branches:
+      - legacy/macos-12
+      - 'codex/legacy-*'
+  pull_request:
+    branches:
+      - legacy/macos-12
+
+jobs:
+  compatibility:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run regression and compatibility tests
+        run: swift test
+      - name: Build Universal app without registration
+        run: ./Scripts/build_app.sh --app-only --no-register
+      - name: Verify deployment targets, architectures and signing
+        run: |
+          ./Scripts/verify_compatibility.sh
+          codesign --verify --deep --strict dist/BoltZip.app
+          plutil -lint dist/BoltZip.app/Contents/Info.plist dist/BoltZip.app/Contents/PlugIns/BoltZipFinderSync.appex/Contents/Info.plist
+          ! grep -rn "/Users/" Sources Scripts showcase
