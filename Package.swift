@@ -75,6 +75,11 @@ let package = Package(
             path: "Sources/BoltZipApp"
         ),
         .testTarget(
+            name: "BoltZipAppTests",
+            dependencies: ["BoltZipApp"],
+            path: "Tests/BoltZipAppTests"
+        ),
+        .testTarget(
             name: "BoltZipCoreTests",
             dependencies: ["BoltZipCore"],
             path: "Tests/BoltZipCoreTests"

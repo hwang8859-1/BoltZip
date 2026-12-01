@@ -9,12 +9,14 @@ struct RecentArchiveRow: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: BoltRadius.row, style: .continuous)
+        let folder = url.deletingLastPathComponent()
+        let folderPath = (folder.path as NSString).abbreviatingWithTildeInPath
         HStack(spacing: 6) {
             Button {
                 vm.openArchive(url: url)
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "doc.zipper")
+                    Image(systemName: BoltFileIconCatalog.sfSymbolName(forFilename: url.lastPathComponent))
                         .font(BoltType.body)
                         .foregroundStyle(.cyan)
                         .frame(width: 18)
@@ -25,7 +27,7 @@ struct RecentArchiveRow: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text((url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+                        Text(folder.lastPathComponent.isEmpty ? folderPath : folder.lastPathComponent)
                             .font(BoltType.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -37,6 +39,7 @@ struct RecentArchiveRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(folderPath)
 
             BoltCloseIconButton(
                 helpText: l.ctxRemoveRecent,
@@ -53,7 +56,6 @@ struct RecentArchiveRow: View {
         .background(
             shape.fill(Color.primary.opacity(isHovered ? 0.06 : 0.0))
         )
-        .boltGlassSurface(.clear, interactive: true, in: shape)
         .onHover { isHovered = $0 }
         .contextMenu {
             Button(l.ctxOpenBrowse) { vm.openArchive(url: url) }

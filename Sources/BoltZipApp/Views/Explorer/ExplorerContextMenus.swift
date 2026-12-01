@@ -4,7 +4,7 @@ import SwiftUI
 extension ArchiveExplorerView {
     @ViewBuilder
     func rowContextMenu(ids: Set<String>, listing: ArchiveListing, l: L10n) -> some View {
-        let picked = vm.visibleEntries.filter { ids.contains($0.id) }
+        let picked = ids.compactMap { vm.visibleEntryByID[$0] }
         if let first = picked.first, picked.count == 1 {
             if vm.isSearchingActive {
                 Button {
@@ -46,8 +46,12 @@ extension ArchiveExplorerView {
             vm.testIntegrity()
         }
 
-        if listing.format.supportsInPlaceEditing {
+        if listing.canEditInPlace {
             Divider()
+            if let single = picked.first, picked.count == 1, !single.isDirectory, !single.isSymbolicLink {
+                Button(l.editEntryText) { vm.editEntryText(single) }
+                Button(l.replaceEntryFile) { vm.replaceEntryFile(single) }
+            }
             Button(l.ctxAddHere) {
                 vm.addItemsToCurrentZipPanel()
             }
@@ -61,7 +65,7 @@ extension ArchiveExplorerView {
             }
             Button(l.ctxDeleteFromArchive, role: .destructive) {
                 vm.selectedEntryIDs = ids
-                vm.deleteSelectedEntries()
+                vm.requestDeleteSelectedEntries()
             }
         }
     }
@@ -78,13 +82,34 @@ extension ArchiveExplorerView {
             vm.activeSheet = .extractOptions(.smart)
         }
 
-        if listing.format.supportsInPlaceEditing {
+        if listing.canEditInPlace {
             Divider()
             Button(l.ctxAddHere) {
                 vm.addItemsToCurrentZipPanel()
             }
             Button(l.ctxNewFolderHere) {
                 vm.activeSheet = .createFolder(parentFolder: vm.currentFolder)
+            }
+            Menu(l.zipAddAlgoLabel) {
+                ForEach(listing.format.supportedAlgorithms) { algo in
+                    Button {
+                        vm.preferredZipEditAlgorithm = algo
+                    } label: {
+                        let resolvedCurrent = listing.format.supportedAlgorithms.contains(vm.preferredZipEditAlgorithm)
+                            ? vm.preferredZipEditAlgorithm
+                            : listing.format.defaultAlgorithm
+                        if resolvedCurrent == algo {
+                            Label(algo.shortName, systemImage: "checkmark")
+                        } else {
+                            Text(algo.shortName)
+                        }
+                    }
+                }
+            }
+            if listing.format.supportsArchiveComment {
+                Button(l.archiveCommentEditBtn) {
+                    vm.activeSheet = .editArchiveComment(current: listing.comment)
+                }
             }
         }
 

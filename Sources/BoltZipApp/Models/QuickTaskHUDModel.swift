@@ -1,7 +1,8 @@
 import AppKit
 import BoltZipCore
-import Combine
 import Foundation
+import Combine
+import os
 
 private final class WeakHUDRef: @unchecked Sendable {
     weak var model: QuickTaskHUDModel?
@@ -110,16 +111,9 @@ final class QuickTaskHUDModel: ObservableObject {
             switch self {
             case .compress:
                 return self
-            case .extract(let id, let archiveURL, let options):
-                let updated = ExtractOptions(
-                    destinationURL: options.destinationURL,
-                    mode: options.mode,
-                    overwritePolicy: options.overwritePolicy,
-                    password: password,
-                    encoding: options.encoding,
-                    stripMacJunk: options.stripMacJunk
-                )
-                return .extract(id: id, archiveURL: archiveURL, options: updated)
+            case .extract(let id, let archiveURL, var options):
+                options.password = password
+                return .extract(id: id, archiveURL: archiveURL, options: options)
             }
         }
     }
@@ -154,8 +148,8 @@ final class QuickTaskHUDModel: ObservableObject {
     var onKeyFocusRequested: (() -> Void)?
     var onLayoutNeedsUpdate: (() -> Void)?
     var onOperationSucceeded: ((Operation, URL) -> Void)?
-    var completionAutoDismissDelay: TimeInterval = 2.6
-    var cancelledAutoDismissDelay: TimeInterval = 1.2
+    @Published var completionAutoDismissDelay: TimeInterval = 2.6
+    @Published var cancelledAutoDismissDelay: TimeInterval = 1.2
 
     // MARK: - Execution & Timing Internals
 
@@ -318,11 +312,13 @@ final class QuickTaskHUDModel: ObservableObject {
 
     // MARK: - Private Execution
 
-    private func start(_ operation: Operation, preserveElapsed: Bool = false) {
+    private func start(_ rawOperation: Operation, preserveElapsed: Bool = false) {
         autoDismissTask?.cancel()
         autoDismissTask = nil
         runningTask?.cancel()
         stopUITimer()
+
+        let operation = rawOperation
 
         activeGeneration &+= 1
         let generation = activeGeneration
@@ -389,7 +385,7 @@ final class QuickTaskHUDModel: ObservableObject {
                     controller: controller,
                     progress: progress
                 )
-                return urls.last ?? outputURL
+                return options.format == .sevenZip ? (urls.first ?? outputURL) : (urls.last ?? outputURL)
 
             case .extract(_, let archiveURL, let options):
                 return try BoltArchiveEngine.extract(
@@ -509,7 +505,7 @@ final class QuickTaskHUDModel: ObservableObject {
         if !pendingQueue.isEmpty {
             pendingQueue.removeAll()
         }
-        phase = .failed(error.localizedDescription)
+        phase = .failed(L10n.current.operationErrorMessage(error))
     }
 
     // MARK: - Clocks & Timers
@@ -518,7 +514,7 @@ final class QuickTaskHUDModel: ObservableObject {
         uiTimerTask?.cancel()
         uiTimerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 250000000)
                 guard let self, !Task.isCancelled, self.activeGeneration == generation else { return }
                 if case .running = self.phase {
                     self.updateActiveElapsed()
@@ -588,8 +584,7 @@ final class QuickTaskHUDModel: ObservableObject {
     private func scheduleAutoDismiss(after seconds: TimeInterval) {
         autoDismissTask?.cancel()
         autoDismissTask = Task { @MainActor [weak self] in
-            let ns = UInt64(max(0.05, seconds) * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: ns)
+            try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             guard !self.isHovering else { return }
             switch self.phase {
@@ -621,7 +616,8 @@ final class QuickTaskHUDModel: ObservableObject {
             let isDir = (try? first.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             baseName = isDir ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent
         } else {
-            baseName = "\(parentDir.lastPathComponent)_归档"
+            let suffix = BoltCoreLocalization.t("归档", "封存檔", "Archive", "アーカイブ")
+            baseName = "\(parentDir.lastPathComponent)_\(suffix)"
         }
         let ext = format.fileExtension
         var candidate = parentDir.appendingPathComponent("\(baseName).\(ext)")

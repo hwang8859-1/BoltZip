@@ -1,15 +1,5 @@
 import AppKit
-import BoltZipCore
-import Foundation
 import SwiftUI
-
-struct FolderTreeNode: Identifiable, Hashable, Sendable {
-    let id: String
-    let name: String
-    let path: String
-    var children: [FolderTreeNode]
-    let fileCount: Int
-}
 
 enum AppTheme: String, CaseIterable, Identifiable, Sendable {
     case system
@@ -33,6 +23,22 @@ enum AppTheme: String, CaseIterable, Identifiable, Sendable {
         case .dark: return NSAppearance(named: .darkAqua)
         }
     }
+
+    func title(_ l: L10n) -> String {
+        switch self {
+        case .system: return l.themeSystem
+        case .light: return l.themeLight
+        case .dark: return l.themeDark
+        }
+    }
+}
+
+enum AppIconStyle: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
 
     func title(_ l: L10n) -> String {
         switch self {
@@ -114,54 +120,4 @@ enum AppBackgroundColor: String, CaseIterable, Identifiable, Sendable {
             return base
         }
     }
-}
-
-enum SortColumn: String, CaseIterable, Identifiable {
-    case name
-    case uncompressedSize
-    case compressedSize
-    case ratio
-    case method
-    case modifiedDate
-
-    var id: String { rawValue }
-}
-
-enum ActiveSheet: Identifiable {
-    case createArchive([URL])
-    case extractOptions(ExtractMode)
-    case integrityReport(IntegrityReport)
-    case benchmark
-    case passwordPrompt(PasswordPurpose)
-    case createFolder(parentFolder: String)
-    case renamePath(oldPath: String, currentName: String)
-    case entryProperties(ArchiveEntry)
-
-    var id: String {
-        switch self {
-        case .createArchive: return "createArchive"
-        case .extractOptions: return "extractOptions"
-        case .integrityReport: return "integrityReport"
-        case .benchmark: return "benchmark"
-        case .passwordPrompt: return "passwordPrompt"
-        case .createFolder(let parent): return "createFolder-\(parent)"
-        case .renamePath(let oldPath, _): return "rename-\(oldPath)"
-        case .entryProperties(let entry): return "props-\(entry.id)"
-        }
-    }
-}
-
-enum PasswordPurpose {
-    case openArchive(url: URL, fromExternalFinder: Bool)
-    case preview(ArchiveEntry)
-    case extract(archiveURL: URL, options: ExtractOptions)
-    case testIntegrity(archiveURL: URL)
-}
-
-struct PendingExtractConflict: Identifiable {
-    let id = UUID()
-    let archiveURL: URL
-    let options: ExtractOptions
-    let destinationRoot: URL
-    let conflictingNames: [String]
 }

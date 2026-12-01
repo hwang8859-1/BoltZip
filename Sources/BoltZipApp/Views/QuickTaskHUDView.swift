@@ -10,23 +10,27 @@ struct QuickTaskHUDView: View {
     private var l10n: L10n { vm.l10n }
 
     var body: some View {
-        let glassEnabled = isFloatingWindow ? vm.supportsLiquidGlass : vm.effectiveWindowTranslucency
-        BoltGlassContainer(spacing: 12) {
-            VStack(alignment: .leading, spacing: 12) {
-                headerRow
-                progressSection
+        let glassEnabled = vm.effectiveWindowTranslucency
+        VStack(alignment: .leading, spacing: 12) {
+            headerRow
+            progressSection
 
-                if case .needsPassword(_, let wrongAttempt) = hud.phase {
-                    passwordPromptSection(wrongAttempt: wrongAttempt)
-                }
-
-                footerRow
+            if case .needsPassword(_, let wrongAttempt) = hud.phase {
+                passwordPromptSection(wrongAttempt: wrongAttempt)
             }
-            .padding(16)
-            .frame(width: isFloatingWindow ? 404 : nil)
-            .frame(maxWidth: isFloatingWindow ? 404 : 408)
-            .modifier(HUDSurfaceModifier(useLiquidGlass: glassEnabled, isFloatingWindow: isFloatingWindow))
+
+            footerRow
         }
+        .padding(16)
+        .frame(width: isFloatingWindow ? 404 : nil)
+        .frame(maxWidth: isFloatingWindow ? 404 : 408)
+        .background {
+            if isFloatingWindow {
+                BoltWindowDragHandle()
+            }
+        }
+        .modifier(HUDSurfaceModifier(useLiquidGlass: glassEnabled, isFloatingWindow: isFloatingWindow))
+        .environment(\.boltGlassIntensity, vm.glassIntensity)
         .padding(.horizontal, 16)
         .padding(.vertical, isFloatingWindow ? 14 : 16)
         .onHover { hovering in
@@ -94,18 +98,11 @@ struct QuickTaskHUDView: View {
     private var rightHeaderMetric: some View {
         switch hud.phase {
         case .preparing, .running, .paused:
-            if #available(macOS 13.0, *) {
-                Text(hud.percentageText)
-                    .font(BoltType.metricLarge)
-                    .monospacedDigit()
-                    .foregroundStyle(hud.phase == .paused ? Color.orange : Color.primary)
-                    .contentTransition(.numericText())
-            } else {
-                Text(hud.percentageText)
-                    .font(BoltType.metricLarge)
-                    .monospacedDigit()
-                    .foregroundStyle(hud.phase == .paused ? Color.orange : Color.primary)
-            }
+            Text(hud.percentageText)
+                .font(BoltType.metricLarge)
+                .monospacedDigit()
+                .foregroundStyle(hud.phase == .paused ? Color.orange : Color.primary)
+                .boltNumericTextTransition()
         case .completed:
             Image(systemName: "checkmark.circle.fill")
                 .font(BoltType.statusGlyph)
@@ -164,7 +161,7 @@ struct QuickTaskHUDView: View {
             Divider().opacity(0.45)
 
             if wrongAttempt {
-                Text(l10n.hudNeedsPassword)
+                Text(l10n.retryArchivePassword)
                     .font(BoltType.captionMedium)
                     .foregroundStyle(.red)
             }
@@ -177,18 +174,22 @@ struct QuickTaskHUDView: View {
                         hud.submitPassword()
                     }
 
-                Button(l10n.cancel) {
-                    hud.cancelPasswordPrompt()
-                }
-                .controlSize(.small)
-                .boltGlassButton()
+                BoltGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(l10n.cancel) {
+                            hud.cancelPasswordPrompt()
+                        }
+                        .controlSize(.small)
+                        .boltGlassButton()
 
-                Button(l10n.hudUnlockBtn) {
-                    hud.submitPassword()
+                        Button(l10n.hudUnlockBtn) {
+                            hud.submitPassword()
+                        }
+                        .controlSize(.small)
+                        .disabled(hud.passwordInput.isEmpty)
+                        .boltGlassProminentButton()
+                    }
                 }
-                .controlSize(.small)
-                .disabled(hud.passwordInput.isEmpty)
-                .boltGlassProminentButton()
             }
         }
     }
@@ -288,26 +289,30 @@ struct QuickTaskHUDView: View {
             }
 
         case .completed:
-            HStack(spacing: 6) {
-                Button(l10n.hudRevealBtn) {
-                    hud.revealResult()
-                }
-                .controlSize(.small)
-                .boltGlassProminentButton()
+            BoltGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button(l10n.hudRevealBtn) {
+                        hud.revealResult()
+                    }
+                    .controlSize(.small)
+                    .boltGlassProminentButton()
 
+                    Button(l10n.close) {
+                        hud.dismiss()
+                    }
+                    .controlSize(.small)
+                    .boltGlassButton()
+                }
+            }
+
+        case .cancelled, .failed:
+            BoltGlassContainer(spacing: 6) {
                 Button(l10n.close) {
                     hud.dismiss()
                 }
                 .controlSize(.small)
                 .boltGlassButton()
             }
-
-        case .cancelled, .failed:
-            Button(l10n.close) {
-                hud.dismiss()
-            }
-            .controlSize(.small)
-            .boltGlassButton()
 
         case .idle, .needsPassword:
             EmptyView()
@@ -401,20 +406,31 @@ struct QuickTaskHUDView: View {
 private struct HUDSurfaceModifier: ViewModifier {
     let useLiquidGlass: Bool
     let isFloatingWindow: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: BoltRadius.hero, style: .continuous)
-        if useLiquidGlass && isFloatingWindow {
+        if isFloatingWindow {
             content
-                .boltGlassSurface(.regular, in: shape)
+                .boltLayeredSurface(
+                    glassEnabled: useLiquidGlass,
+                    level: .elevated,
+                    tone: .regular,
+                    in: shape
+                )
                 .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
         } else {
+            let effectiveCover = useLiquidGlass && !reduceTransparency
             content
-                .background(.regularMaterial, in: shape)
+                .boltWithinWindowGlassCover(
+                    glassEnabled: effectiveCover,
+                    dividerEdge: nil,
+                    cornerRadius: BoltRadius.hero
+                )
                 .overlay(
                     shape
-                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
                 )
                 .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
         }

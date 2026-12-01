@@ -40,13 +40,16 @@ final class ForwardingMenuDelegateProxy: NSObject, NSMenuDelegate {
     }
 }
 
-/// Target handling merged top menu bar actions (`新建压缩包`, `打开压缩包`, `设置…`, `关于 BoltZip`).
+/// Target handling merged top menu bar actions (`新建压缩包`, `打开压缩包`, `修复损坏的 ZIP 归档`, `关于 BoltZip`).
 @MainActor
 final class MergedMenuActionTarget: NSObject {
     var onNewArchive: (() -> Void)?
     var onOpenArchive: (() -> Void)?
-    var onOpenSettings: (() -> Void)?
+    var onRepairZip: (() -> Void)?
+    var onOpenMCPHelp: (() -> Void)?
+    var onCheckUpdates: (() -> Void)?
     var onOpenAbout: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
 
     @objc func performNewArchive(_ sender: Any?) {
         onNewArchive?()
@@ -56,9 +59,19 @@ final class MergedMenuActionTarget: NSObject {
         onOpenArchive?()
     }
 
-    @objc func performOpenSettings(_ sender: Any?) {
-        onOpenSettings?()
+    @objc func performRepairZip(_ sender: Any?) {
+        onRepairZip?()
     }
+
+    @objc func performOpenMCPHelp(_ sender: Any?) {
+        onOpenMCPHelp?()
+    }
+
+    @objc func performCheckUpdates(_ sender: Any?) {
+        onCheckUpdates?()
+    }
+
+    @objc func performOpenSettings(_ sender: Any?) { onOpenSettings?() }
 
     @objc func performOpenAbout(_ sender: Any?) {
         onOpenAbout?()
@@ -68,9 +81,11 @@ final class MergedMenuActionTarget: NSObject {
 /// Consolidates the macOS menu bar into a single `BoltZip` menu after `` with exact order:
 /// 1. 新建压缩包 (⌘N)
 /// 2. 打开压缩包 (⌘O)
-/// 3. 设置… (⌘,)
-/// 4. 关于 BoltZip
-/// 5. 退出 BoltZip (⌘Q)
+/// 3. 修复损坏的 ZIP 归档… (⌥⌘R)
+/// 4. 设置… (⌘,)
+/// 5. 检查更新…
+/// 6. 关于 BoltZip
+/// 7. 退出 BoltZip (⌘Q)
 @MainActor
 final class MainMenuManager {
     private var observersInstalled = false
@@ -91,14 +106,30 @@ final class MainMenuManager {
         item.target = actionTarget
         return item
     }()
-    private lazy var settingsMenuItem: NSMenuItem = {
-        let item = NSMenuItem(title: "", action: #selector(MergedMenuActionTarget.performOpenSettings(_:)), keyEquivalent: ",")
-        item.keyEquivalentModifierMask = .command
+    private lazy var repairZipItem: NSMenuItem = {
+        let item = NSMenuItem(title: "", action: #selector(MergedMenuActionTarget.performRepairZip(_:)), keyEquivalent: "r")
+        item.keyEquivalentModifierMask = [.command, .option]
+        item.target = actionTarget
+        return item
+    }()
+    private lazy var mcpHelpItem: NSMenuItem = {
+        let item = NSMenuItem(title: "", action: #selector(MergedMenuActionTarget.performOpenMCPHelp(_:)), keyEquivalent: "")
+        item.target = actionTarget
+        return item
+    }()
+    private lazy var checkUpdatesItem: NSMenuItem = {
+        let item = NSMenuItem(title: "", action: #selector(MergedMenuActionTarget.performCheckUpdates(_:)), keyEquivalent: "")
         item.target = actionTarget
         return item
     }()
     private lazy var aboutItem: NSMenuItem = {
         let item = NSMenuItem(title: "", action: #selector(MergedMenuActionTarget.performOpenAbout(_:)), keyEquivalent: "")
+        item.target = actionTarget
+        return item
+    }()
+    private lazy var legacySettingsItem: NSMenuItem = {
+        let item = NSMenuItem(title: "", action: #selector(MergedMenuActionTarget.performOpenSettings(_:)), keyEquivalent: ",")
+        item.keyEquivalentModifierMask = .command
         item.target = actionTarget
         return item
     }()
@@ -108,13 +139,19 @@ final class MainMenuManager {
     func configureActions(
         onNewArchive: @escaping () -> Void,
         onOpenArchive: @escaping () -> Void,
+        onRepairZip: @escaping () -> Void,
+        onOpenMCPHelp: @escaping () -> Void,
+        onCheckUpdates: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenAbout: @escaping () -> Void
     ) {
         actionTarget.onNewArchive = onNewArchive
         actionTarget.onOpenArchive = onOpenArchive
-        actionTarget.onOpenSettings = onOpenSettings
+        actionTarget.onRepairZip = onRepairZip
+        actionTarget.onOpenMCPHelp = onOpenMCPHelp
+        actionTarget.onCheckUpdates = onCheckUpdates
         actionTarget.onOpenAbout = onOpenAbout
+        actionTarget.onOpenSettings = onOpenSettings
     }
 
     func installObservers(onMenuPruneNeeded: @escaping @MainActor () -> Void) {
@@ -180,9 +217,12 @@ final class MainMenuManager {
     private func syncMergedAppMenu(_ submenu: NSMenu, l: L10n) {
         if newArchiveItem.title != l.newArchive { newArchiveItem.title = l.newArchive }
         if openArchiveItem.title != l.openArchive { openArchiveItem.title = l.openArchive }
-        if settingsMenuItem.title != l.settingsMenuTitle { settingsMenuItem.title = l.settingsMenuTitle }
+        if repairZipItem.title != l.recoverZipMenuTitle { repairZipItem.title = l.recoverZipMenuTitle }
+        if mcpHelpItem.title != l.mcpMenuTitle { mcpHelpItem.title = l.mcpMenuTitle }
+        if checkUpdatesItem.title != l.checkForUpdatesMenuTitle { checkUpdatesItem.title = l.checkForUpdatesMenuTitle }
         if aboutItem.title != l.aboutMenuTitle { aboutItem.title = l.aboutMenuTitle }
 
+        let settingsItem: NSMenuItem? = legacySettingsItem
         let quitItem = submenu.items.first { item in
             !item.isAlternate && !item.isSeparatorItem && (
                 item.action == #selector(NSApplication.terminate(_:))
@@ -190,18 +230,24 @@ final class MainMenuManager {
             )
         }
 
+        if let settingsItem, settingsItem.title != l.settingsMenuTitle {
+            settingsItem.title = l.settingsMenuTitle
+        }
         if let quitItem, quitItem.title != l.quitMenuTitle {
             quitItem.title = l.quitMenuTitle
         }
 
-        // Required order: 新建压缩包、打开压缩包，设置，关于，退出
+        // Required order: 新建压缩包、打开压缩包、修复损坏的 ZIP 归档，AI Agent (MCP) 服务，设置，关于，退出
         var desired: [NSMenuItem] = [
             newArchiveItem,
             openArchiveItem,
-            actionsSeparator,
-            settingsMenuItem,
-            aboutItem
+            repairZipItem,
+            mcpHelpItem,
+            actionsSeparator
         ]
+        if let settingsItem { desired.append(settingsItem) }
+        desired.append(checkUpdatesItem)
+        desired.append(aboutItem)
         if let quitItem {
             desired.append(quitSeparator)
             desired.append(quitItem)

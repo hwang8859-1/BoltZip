@@ -37,6 +37,7 @@ struct BoltZipApp: App {
         let vm = appDelegate.viewModel
         WindowGroup {
             MainWindowView(vm: vm)
+                .handlesExternalEvents(preferring: Set(["*"]), allowing: Set(["*"]))
                 .background(
                     MainWindowLaunchBridge { window in
                         appDelegate.registerMainWindow(window) {
@@ -46,7 +47,7 @@ struct BoltZipApp: App {
                 )
         }
         .windowToolbarStyle(.unifiedCompact)
-        .handlesExternalEvents(matching: Set(["finder"]))
+        .handlesExternalEvents(matching: Set(["*"]))
         .commands {
             CommandGroup(replacing: .appInfo) {}
             CommandGroup(replacing: .appVisibility) {}

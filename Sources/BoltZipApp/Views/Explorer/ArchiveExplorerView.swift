@@ -15,6 +15,7 @@ struct ArchiveExplorerView: View {
     @State private var lastTappedEntryID: String?
     @State private var lastTapTime: Date = .distantPast
     @State private var selectionAnchorID: String?
+    @State private var pointerTracker = ExplorerPointerTracker()
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -25,7 +26,7 @@ struct ArchiveExplorerView: View {
 
     var body: some View {
         let l = vm.l10n
-        let isSidebarVisible = vm.isSidebarVisible
+        let isSidebarVisible = vm.columnVisibility != .detailOnly
         let glassEnabled = vm.effectiveWindowTranslucency
 
         GeometryReader { geo in
@@ -49,11 +50,6 @@ struct ArchiveExplorerView: View {
                 .padding(.top, topOffset + 4)
                 .padding(.bottom, 10)
                 .frame(width: w, height: geo.size.height)
-
-                Color.clear
-                    .frame(width: w, height: topOffset)
-                    .boltWithinWindowGlassCover(glassEnabled: glassEnabled, dividerEdge: .bottom)
-                    .allowsHitTesting(false)
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -62,11 +58,16 @@ struct ArchiveExplorerView: View {
             expandAncestors(for: vm.currentFolder)
         }
         .onChange(of: listing.archiveURL) { _ in
+            pointerTracker.hoveredEntry = nil
             seedExpandedFolders(from: vm.folderTree)
             expandAncestors(for: vm.currentFolder)
         }
         .onChange(of: vm.currentFolder) { newPath in
+            pointerTracker.hoveredEntry = nil
             expandAncestors(for: newPath)
+        }
+        .onChange(of: vm.selectedEntryIDs) { _ in
+            vm.scheduleDebouncedQuickLookUpdateIfVisible()
         }
     }
 
@@ -74,43 +75,42 @@ struct ArchiveExplorerView: View {
     private func leftGlassSidebar(l: L10n, glassEnabled: Bool) -> some View {
         BoltGlassContainer(spacing: 8) {
             VStack(spacing: 8) {
-                ZStack(alignment: .top) {
-                    ScrollViewReader { treeProxy in
-                        ScrollView(.vertical, showsIndicators: true) {
-                            LazyVStack(alignment: .leading, spacing: 2) {
-                                GlassFolderTreeRow(
-                                    node: vm.folderTree,
-                                    depth: 0,
-                                    vm: vm,
-                                    canEditZip: listing.format.supportsInPlaceEditing,
-                                    glassEnabled: glassEnabled,
-                                    expandedPaths: $expandedFolderPaths
-                                )
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.top, 6)
-                            .padding(.bottom, 8)
+                ScrollViewReader { treeProxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            GlassFolderTreeRow(
+                                node: vm.folderTree,
+                                depth: 0,
+                                selectedFolder: vm.currentFolder,
+                                l: l,
+                                canEditZip: listing.canEditInPlace,
+                                glassEnabled: glassEnabled,
+                                expandedPaths: $expandedFolderPaths,
+                                vm: vm
+                            )
                         }
-                        .boltScrollTopMargin(BoltMetrics.headerHeight)
-                        .onChange(of: vm.currentFolder) { newPath in
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                treeProxy.scrollTo(newPath, anchor: .center)
-                            }
+                        .padding(.horizontal, 6)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
+                    }
+                    .boltTopScrollHeaderBar(glassEnabled: glassEnabled, dividerEdge: .bottom) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.fill")
+                                .font(BoltType.captionMedium)
+                                .foregroundStyle(.cyan)
+                            Text(l.folderTreeSection)
+                                .font(BoltType.cardEyebrow)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: BoltMetrics.headerHeight)
+                    }
+                    .onChange(of: vm.currentFolder) { newPath in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            treeProxy.scrollTo(newPath, anchor: .center)
                         }
                     }
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.fill")
-                            .font(BoltType.captionMedium)
-                            .foregroundStyle(.cyan)
-                        Text(l.folderTreeSection)
-                            .font(BoltType.cardEyebrow)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: BoltMetrics.headerHeight)
-                    .boltWithinWindowGlassCover(glassEnabled: glassEnabled, dividerEdge: .bottom)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous))
@@ -129,30 +129,15 @@ struct ArchiveExplorerView: View {
 
     @ViewBuilder
     private func sidebarSummaryCard(l: L10n, glassEnabled: Bool) -> some View {
+        let selected = vm.selectedEntries
         VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(listing.format.displayName)
-                    .font(BoltType.badge)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .boltLayeredSurface(
-                        glassEnabled: glassEnabled,
-                        tone: .regular,
-                        tint: .cyan.opacity(0.16),
-                        in: Capsule()
-                    )
-                Spacer()
-                if listing.hasEncryptedEntries {
-                    Label(l.encryptedBadge, systemImage: "lock.fill")
-                        .font(BoltType.badge)
-                        .foregroundStyle(.orange)
-                }
+            if selected.count == 1, let entry = selected.first {
+                singleEntryInspectorSection(entry: entry, l: l, glassEnabled: glassEnabled)
+            } else if selected.count > 1 {
+                multiSelectionInspectorSection(count: selected.count, l: l, glassEnabled: glassEnabled)
+            } else {
+                archiveOverviewInspectorSection(l: l, glassEnabled: glassEnabled)
             }
-
-            InfoMetricRow(label: l.totalEntries, value: l.itemCount(listing.entries.count))
-            InfoMetricRow(label: l.originalSize, value: DropHelper.formatBytes(listing.totalUncompressedBytes))
-            InfoMetricRow(label: l.packedSize, value: DropHelper.formatBytes(listing.totalCompressedBytes))
-            InfoMetricRow(label: l.spaceSaved, value: String(format: "%.1f%%", listing.overallCompressionRatioPercent))
 
             BoltSectionDivider(glassEnabled: glassEnabled)
 
@@ -179,6 +164,148 @@ struct ArchiveExplorerView: View {
             tone: .regular,
             in: RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous)
         )
+    }
+
+    @ViewBuilder
+    private func archiveOverviewInspectorSection(l: L10n, glassEnabled: Bool) -> some View {
+        HStack {
+            BoltReadOnlyBadge(text: l.archiveFormatDisplayName(listing.format, fileURL: listing.archiveURL), isEmphasized: true)
+            Spacer()
+            if listing.hasEncryptedEntries {
+                Label(l.encryptedBadge, systemImage: "lock.fill")
+                    .font(BoltType.badge)
+                    .foregroundStyle(.orange)
+            }
+        }
+
+        InfoMetricRow(label: l.totalEntries, value: l.itemCount(listing.entries.count))
+        InfoMetricRow(label: l.originalSize, value: DropHelper.formatBytes(listing.totalUncompressedBytes))
+        InfoMetricRow(label: l.packedSize, value: DropHelper.formatBytes(listing.totalCompressedBytes))
+        InfoMetricRow(
+            label: l.spaceSaved,
+            value: String(format: "%.1f%%", listing.overallCompressionRatioPercent),
+            valueColor: .green
+        )
+
+        if !listing.comment.isEmpty || (listing.canEditInPlace && listing.format.supportsArchiveComment) {
+            HStack(spacing: 6) {
+                Text(l.archiveCommentTitle)
+                    .font(BoltType.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if listing.format.supportsArchiveComment {
+                    Button {
+                        vm.activeSheet = .editArchiveComment(current: listing.comment)
+                    } label: {
+                        Text(listing.comment.isEmpty ? l.archiveCommentEditBtn : listing.comment)
+                            .font(BoltType.caption)
+                            .foregroundStyle(listing.comment.isEmpty ? Color.accentColor : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(listing.comment)
+                        .font(BoltType.caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func singleEntryInspectorSection(entry: ArchiveEntry, l: L10n, glassEnabled: Bool) -> some View {
+        let ext = (entry.name as NSString).pathExtension.uppercased()
+        let kindLabel = entry.isDirectory
+            ? l.inspectorFolderType
+            : (ext.isEmpty ? l.inspectorGenericFile : l.inspectorFileExt(ext))
+
+        HStack(spacing: 6) {
+            Image(systemName: BoltFileIconCatalog.sfSymbolName(for: entry))
+                .font(BoltType.subbody)
+                .foregroundStyle(entry.isDirectory ? Color.accentColor : Color.cyan)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(entry.name)
+                    .font(BoltType.captionMedium)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(kindLabel)
+                    .font(BoltType.badge)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if entry.isEncrypted {
+                Image(systemName: "lock.fill")
+                    .font(BoltType.badge)
+                    .foregroundStyle(.orange)
+                    .help(entry.encryptionLabel)
+            }
+        }
+
+        InfoMetricRow(label: l.colOriginalSize, value: entry.isDirectory ? "—" : DropHelper.formatBytes(entry.uncompressedSize))
+        InfoMetricRow(label: l.colPackedSize, value: entry.isDirectory ? "—" : DropHelper.formatBytes(entry.compressedSize))
+        InfoMetricRow(
+            label: l.spaceSaved,
+            value: (entry.isDirectory || entry.uncompressedSize == 0) ? "—" : String(format: "%.1f%%", entry.compressionRatioPercent),
+            valueColor: (entry.isDirectory || entry.uncompressedSize == 0) ? nil : .green
+        )
+        InfoMetricRow(label: l.colMethod, value: entry.isEncrypted ? "\(entry.compressionMethodName) · \(entry.encryptionLabel)" : entry.compressionMethodName)
+        if !entry.isDirectory {
+            InfoMetricRow(label: "CRC32", value: entry.crc32 == 0 ? "0x00000000" : String(format: "0x%08X", entry.crc32))
+        }
+        InfoMetricRow(label: l.colModified, value: Self.dateFormatter.string(from: entry.modifiedDate))
+
+        HStack(spacing: 5) {
+            Button(entry.isDirectory ? l.ctxOpenFolder : l.quickLookShort) {
+                vm.previewOrOpenEntry(entry)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            Button(l.extractSelectedShort) {
+                vm.quickExtract(mode: .selected([entry.id]))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+
+            Spacer(minLength: 0)
+
+            Button(l.moreDetailsShort) {
+                vm.activeSheet = .entryProperties(entry)
+            }
+            .buttonStyle(.plain)
+            .font(BoltType.caption)
+            .foregroundStyle(Color.accentColor)
+        }
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func multiSelectionInspectorSection(count: Int, l: L10n, glassEnabled: Bool) -> some View {
+        HStack {
+            BoltReadOnlyBadge(text: l.selectedMultiTitle(count), isEmphasized: true)
+            Spacer()
+        }
+
+        InfoMetricRow(label: l.colOriginalSize, value: DropHelper.formatBytes(vm.selectedTotalUncompressedBytes))
+        InfoMetricRow(label: l.totalEntries, value: l.itemCount(listing.entries.count))
+
+        HStack(spacing: 6) {
+            Button(l.extractSelectedShort) {
+                vm.quickExtract(mode: .selected(vm.selectedEntryIDs))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+
+            Button(l.ctxExportNewZip) {
+                vm.exportSelectedAsNewZip(entryIDs: vm.selectedEntryIDs)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .lineLimit(1)
+        }
+        .padding(.top, 2)
     }
 
     private func sidebarResizeDivider(currentWidth: CGFloat, maxWidth: CGFloat) -> some View {
@@ -219,79 +346,90 @@ struct ArchiveExplorerView: View {
         VStack(spacing: 8) {
             GeometryReader { paneGeo in
                 let cols = ExplorerColumnMetrics(availableWidth: paneGeo.size.width)
-                ZStack(alignment: .top) {
-                    ScrollViewReader { fileProxy in
-                        ScrollView(.vertical, showsIndicators: true) {
-                            LazyVStack(spacing: 2) {
-                                Color.clear
-                                    .frame(height: 0)
-                                    .id("EXPLORER_TOP")
+                let selectedIDs = vm.selectedEntryIDs
+                ScrollViewReader { fileProxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(spacing: 2) {
+                            Color.clear
+                                .frame(height: 0)
+                                .id("EXPLORER_TOP")
 
-                                ForEach(vm.visibleEntries) { entry in
-                                    ExplorerFileRow(
-                                        entry: entry,
-                                        isSelected: vm.selectedEntryIDs.contains(entry.id),
-                                        cols: cols,
-                                        dateString: Self.dateFormatter.string(from: entry.modifiedDate),
-                                        iconName: entry.isDirectory ? "folder.fill" : iconForFile(entry.name),
-                                        onTap: { handleRowTap(entry) }
-                                    )
-                                    .contextMenu {
-                                        let targetIDs: Set<String> = vm.selectedEntryIDs.contains(entry.id)
-                                            ? vm.selectedEntryIDs
-                                            : [entry.id]
-                                        rowContextMenu(ids: targetIDs, listing: listing, l: l)
-                                    }
+                            ForEach(vm.visibleEntries) { entry in
+                                ExplorerFileRow(
+                                    entry: entry,
+                                    isSelected: selectedIDs.contains(entry.id),
+                                    cols: cols,
+                                    dateString: Self.dateFormatter.string(from: entry.modifiedDate),
+                                    iconName: BoltFileIconCatalog.sfSymbolName(for: entry),
+                                    pointerTracker: pointerTracker,
+                                    onTap: { handleRowTap(entry) }
+                                )
+                                .contextMenu {
+                                    let targetIDs: Set<String> = vm.selectedEntryIDs.contains(entry.id)
+                                        ? vm.selectedEntryIDs
+                                        : [entry.id]
+                                    rowContextMenu(ids: targetIDs, listing: listing, l: l)
                                 }
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.top, 4)
-                            .padding(.bottom, 8)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .boltScrollTopMargin(BoltMetrics.headerHeight)
-                        .onChange(of: vm.currentFolder) { _ in
-                            fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
-                        }
-                        .onChange(of: vm.searchText) { _ in
-                            fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
-                        }
-                        .onChange(of: vm.sortColumn) { _ in
-                            fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
-                        }
-                        .onChange(of: vm.sortAscending) { _ in
-                            fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
-                        }
-                        .background {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    vm.selectedEntryIDs.removeAll()
-                                }
-                                .contextMenu {
-                                    emptySpaceContextMenu(listing: listing, l: l)
-                                }
-                        }
+                        .padding(.horizontal, 6)
+                        .padding(.top, 4)
+                        .padding(.bottom, 8)
                     }
-
-                    fileListColumnHeader(l: l, cols: cols, glassEnabled: glassEnabled)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .boltTopScrollHeaderBar(glassEnabled: glassEnabled, dividerEdge: .bottom) {
+                        fileListColumnHeader(l: l, cols: cols)
+                    }
+                    .onChange(of: vm.currentFolder) { _ in
+                        fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
+                    }
+                    .onChange(of: vm.searchText) { _ in
+                        fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
+                    }
+                    .onChange(of: vm.sortColumn) { _ in
+                        fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
+                    }
+                    .onChange(of: vm.sortAscending) { _ in
+                        fileProxy.scrollTo("EXPLORER_TOP", anchor: .top)
+                    }
+                    .background {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                vm.selectedEntryIDs.removeAll()
+                            }
+                            .contextMenu {
+                                emptySpaceContextMenu(listing: listing, l: l)
+                            }
+                    }
+                }
+                .background {
+                    ExplorerListDragHost(
+                        vm: vm,
+                        pointerTracker: pointerTracker,
+                        headerHeight: BoltMetrics.headerHeight,
+                        rowPitch: 32
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .focusable()
             .boltFocusEffectDisabled()
             .clipShape(RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous))
-            .boltLayeredSurface(
-                glassEnabled: glassEnabled,
-                tone: .regular,
+            .background(
+                Color(nsColor: .controlBackgroundColor),
                 in: RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+            )
             .modifier(BoltExplorerKeyNavigationModifier(
-                onPreview: { previewSelectedOrIgnore() },
-                onMove: { delta in moveSelection(delta: delta) }
+                onPreview: { previewSelectedOrReturnIgnored() },
+                onMove: { moveSelection(delta: $0) }
             ))
             .overlay {
-                if isTableDropTargeted && listing.format.supportsInPlaceEditing {
+                if isTableDropTargeted && listing.canEditInPlace {
                     RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous)
                         .strokeBorder(Color.cyan, style: StrokeStyle(lineWidth: 2.5, dash: [7, 5]))
                         .background(Color.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: BoltRadius.card, style: .continuous))
@@ -300,23 +438,27 @@ struct ArchiveExplorerView: View {
                                 .font(BoltType.sectionTitle)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
-                                .boltLayeredSurface(glassEnabled: glassEnabled, tone: .regular, tint: .cyan.opacity(0.22), interactive: true, in: Capsule())
+                                .boltLayeredSurface(glassEnabled: glassEnabled, level: .elevated, tone: .regular, tint: .cyan.opacity(0.22), in: Capsule())
                         }
                 }
             }
             .onDrop(of: [.fileURL], isTargeted: $isTableDropTargeted) { providers in
-                guard listing.format.supportsInPlaceEditing else { return false }
+                guard listing.canEditInPlace else { return false }
                 return DropHelper.extractFileURLs(from: providers) { urls in
                     vm.addItemsToCurrentZip(urls)
                 }
             }
 
-            bottomBreadcrumbBar(l: l, glassEnabled: glassEnabled)
+            if vm.showStatusBar {
+                bottomBreadcrumbBar(l: l, glassEnabled: glassEnabled)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.easeInOut(duration: 0.16), value: vm.showStatusBar)
     }
 
     @ViewBuilder
-    private func fileListColumnHeader(l: L10n, cols: ExplorerColumnMetrics, glassEnabled: Bool) -> some View {
+    private func fileListColumnHeader(l: L10n, cols: ExplorerColumnMetrics) -> some View {
         HStack(spacing: 12) {
             sortableColumnHeader(l.colName, column: .name, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,13 +483,32 @@ struct ArchiveExplorerView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: BoltMetrics.headerHeight)
-        .boltWithinWindowGlassCover(glassEnabled: glassEnabled, dividerEdge: .bottom)
     }
 
     @ViewBuilder
     private func bottomBreadcrumbBar(l: L10n, glassEnabled: Bool) -> some View {
         BoltGlassContainer(spacing: 8) {
             HStack(spacing: 10) {
+                if let parentFrame = vm.archiveBackStack.last {
+                    Button {
+                        vm.navigateBackFromNestedArchive()
+                    } label: {
+                        Label(l.backToParentArchive(parentFrame.archiveURL.lastPathComponent), systemImage: "arrow.uturn.backward")
+                            .font(BoltType.captionMedium)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.plain)
+                    .boltLayeredSurface(
+                        glassEnabled: glassEnabled,
+                        level: .elevated,
+                        tone: .regular,
+                        tint: .orange.opacity(0.18),
+                        interactive: true,
+                        in: Capsule()
+                    )
+                }
+
                 ScrollViewReader { crumbProxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 3) {
@@ -376,15 +537,16 @@ struct ArchiveExplorerView: View {
                                 .buttonStyle(.plain)
                                 .boltLayeredSurface(
                                     glassEnabled: glassEnabled,
-                                    tone: crumb.path == vm.currentFolder ? .regular : .clear,
-                                    tint: crumb.path == vm.currentFolder ? .cyan.opacity(0.18) : nil,
+                                    level: crumb.path == vm.currentFolder ? .elevated : .card,
+                                    tone: .regular,
+                                    tint: crumb.path == vm.currentFolder ? .cyan.opacity(0.16) : nil,
                                     interactive: true,
                                     in: Capsule()
                                 )
                             }
                         }
                     }
-                    .modifier(BoltTrailingScrollAnchorModifier())
+                    .boltTrailingScrollAnchor()
                     .onChange(of: vm.currentFolder) { newPath in
                         withAnimation(.easeInOut(duration: 0.18)) {
                             crumbProxy.scrollTo(newPath, anchor: .trailing)
@@ -436,9 +598,9 @@ struct ArchiveExplorerView: View {
         .buttonStyle(.plain)
     }
 
-    private func previewSelectedOrIgnore() -> Bool {
+    private func previewSelectedOrReturnIgnored() -> Bool {
         guard let firstID = vm.selectedEntryIDs.first,
-              let entry = vm.visibleEntries.first(where: { $0.id == firstID }) else { return false }
+              let entry = vm.visibleEntryByID[firstID] else { return false }
         vm.previewOrOpenEntry(entry)
         return true
     }
@@ -499,14 +661,12 @@ struct ArchiveExplorerView: View {
 
     private func seedExpandedFolders(from root: FolderTreeNode) {
         var expanded: Set<String> = [root.path]
-        var queue: [FolderTreeNode] = [root]
-        var index = 0
-        while index < queue.count && expanded.count < 140 {
-            let current = queue[index]
-            index += 1
-            for child in current.children where expanded.count < 140 {
-                expanded.insert(child.path)
-                queue.append(child)
+        if root.children.count == 1, let singleTop = root.children.first {
+            // Auto-expand single top-level wrapper folder so inner root structure is immediately visible
+            expanded.insert(singleTop.path)
+            for grandChild in singleTop.children.prefix(24) {
+                if expanded.count >= 26 { break }
+                expanded.insert(grandChild.path)
             }
         }
         expandedFolderPaths = expanded
@@ -520,75 +680,6 @@ struct ArchiveExplorerView: View {
         for part in parts {
             acc += part + "/"
             expandedFolderPaths.insert(acc)
-        }
-    }
-
-    private func iconForFile(_ name: String) -> String {
-        let ext = (name as NSString).pathExtension.lowercased()
-        switch ext {
-        case "swift", "c", "h", "js", "ts", "py", "json", "xml", "html", "css": return "chevron.left.forwardslash.chevron.right"
-        case "png", "jpg", "jpeg", "webp", "gif", "svg": return "photo"
-        case "pdf": return "doc.richtext"
-        case "md", "txt", "log": return "doc.text"
-        case "zip", "7z", "tar", "gz", "zst", "xz": return "doc.zipper"
-        case "mp4", "mov": return "film"
-        case "mp3", "wav", "m4a": return "waveform"
-        default: return "doc"
-        }
-    }
-}
-
-private struct BoltTrailingScrollAnchorModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 14.0, *) {
-            content.defaultScrollAnchor(.trailing)
-        } else {
-            content
-        }
-    }
-}
-
-private struct BoltExplorerKeyNavigationModifier: ViewModifier {
-    let onPreview: @MainActor () -> Bool
-    let onMove: @MainActor (Int) -> Bool
-    @State private var monitorToken: Any?
-
-    func body(content: Content) -> some View {
-        if #available(macOS 14.0, *) {
-            content
-                .onKeyPress(.space) { onPreview() ? .handled : .ignored }
-                .onKeyPress(.return) { onPreview() ? .handled : .ignored }
-                .onKeyPress(.upArrow) { onMove(-1) ? .handled : .ignored }
-                .onKeyPress(.downArrow) { onMove(1) ? .handled : .ignored }
-        } else {
-            content
-                .onAppear {
-                    guard monitorToken == nil else { return }
-                    monitorToken = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-                              let keyWin = (NSApp as NSApplication?)?.keyWindow,
-                              keyWin.attachedSheet == nil,
-                              !(keyWin.firstResponder is NSTextView) else {
-                            return event
-                        }
-                        switch event.keyCode {
-                        case 49, 36: // Space or Return
-                            return MainActor.assumeIsolated { onPreview() } ? nil : event
-                        case 126: // Up arrow
-                            return MainActor.assumeIsolated { onMove(-1) } ? nil : event
-                        case 125: // Down arrow
-                            return MainActor.assumeIsolated { onMove(1) } ? nil : event
-                        default:
-                            return event
-                        }
-                    }
-                }
-                .onDisappear {
-                    if let token = monitorToken {
-                        NSEvent.removeMonitor(token)
-                        monitorToken = nil
-                    }
-                }
         }
     }
 }

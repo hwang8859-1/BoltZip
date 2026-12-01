@@ -2,9 +2,18 @@ import AppKit
 import BoltZipCore
 import SwiftUI
 
-private final class QuickHUDPanel: NSPanel {
+private final class QuickHUDPanel: NSPanel, BoltDragTrackingWindow {
+    var isUserDragging = false
+    var onUserDraggingChanged: (@MainActor (Bool) -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    func setUserDragging(_ dragging: Bool) {
+        guard isUserDragging != dragging else { return }
+        isUserDragging = dragging
+        onUserDraggingChanged?(dragging)
+    }
 }
 
 @MainActor
@@ -21,6 +30,7 @@ final class QuickTaskHUDWindowController: NSObject, NSWindowDelegate {
     private var hasPositionedOnce: Bool = false
     private var isProgrammaticFrameUpdate: Bool = false
     private var isResizeScheduled: Bool = false
+    private var pendingResizeAfterDrag: Bool = false
 
     var isVisible: Bool { panel?.isVisible == true }
     var onDidHide: (() -> Void)?
@@ -31,11 +41,9 @@ final class QuickTaskHUDWindowController: NSObject, NSWindowDelegate {
             hostingController.rootView = rootView
         } else {
             let hc = NSHostingController(rootView: rootView)
-            if #available(macOS 13.0, *) {
-                // Keep sizingOptions empty: `.preferredContentSize` triggers recursive
-                // `NSHostingView.windowDidLayout() -> updateAnimatedWindowSize` on macOS 26+.
-                hc.sizingOptions = []
-            }
+            // Keep sizingOptions empty: `.preferredContentSize` triggers recursive
+            // `NSHostingView.windowDidLayout() -> updateAnimatedWindowSize` on macOS 26+.
+            if #available(macOS 13.0, *) { hc.sizingOptions = [] }
             self.hostingController = hc
         }
 
@@ -80,6 +88,11 @@ final class QuickTaskHUDWindowController: NSObject, NSWindowDelegate {
             created.hidesOnDeactivate = false
             created.becomesKeyOnlyIfNeeded = true
             created.delegate = self
+            created.onUserDraggingChanged = { [weak self] dragging in
+                guard let self, !dragging, self.pendingResizeAfterDrag else { return }
+                self.pendingResizeAfterDrag = false
+                self.scheduleResizeToFit()
+            }
             self.panel = created
             panel = created
         }
@@ -134,8 +147,7 @@ final class QuickTaskHUDWindowController: NSObject, NSWindowDelegate {
         if #available(macOS 13.0, *) {
             raw = hostingController.sizeThatFits(in: NSSize(width: 436, height: 420))
         } else {
-            let f = hostingController.view.fittingSize
-            raw = NSSize(width: f.width > 10 ? f.width : 436, height: f.height > 10 ? f.height : 184)
+            raw = hostingController.view.fittingSize
         }
         return NSSize(
             width: max(380, ceil(raw.width)),
@@ -144,6 +156,10 @@ final class QuickTaskHUDWindowController: NSObject, NSWindowDelegate {
     }
 
     private func resizePanelIfNeeded(_ panel: NSPanel, to fitting: NSSize) {
+        if let hudPanel = panel as? QuickHUDPanel, hudPanel.isUserDragging {
+            pendingResizeAfterDrag = true
+            return
+        }
         let current = panel.frame
         if abs(current.width - fitting.width) > 1.0 || abs(current.height - fitting.height) > 1.0 {
             let topLeftOrigin = NSPoint(x: current.origin.x, y: current.maxY - fitting.height)
@@ -236,11 +252,12 @@ final class QuickTaskHUDWindowController: NSObject, NSWindowDelegate {
 }
 
 private struct QuickTaskHUDRootView: View {
-    @ObservedObject var vm: WorkspaceViewModel
-    let hud: QuickTaskHUDModel
+    let vm: WorkspaceViewModel
+    @ObservedObject var hud: QuickTaskHUDModel
 
     var body: some View {
         QuickTaskHUDView(vm: vm, hud: hud)
+            .environment(\.boltGlassIntensity, vm.glassIntensity)
             .preferredColorScheme(vm.appTheme.colorScheme)
     }
 }
