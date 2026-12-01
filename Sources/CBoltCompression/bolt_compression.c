@@ -56,6 +56,7 @@ static int dyn_buf_init(dyn_buf_t *b, size_t initial_cap) {
 
 static int dyn_buf_append(dyn_buf_t *b, const uint8_t *src, size_t len) {
     if (len == 0) return 0;
+    if (len > SIZE_MAX - b->size) return -1;
     if (b->size + len > b->capacity) {
         size_t new_cap = b->capacity;
         while (new_cap < b->size + len) {
@@ -89,7 +90,7 @@ void bolt_free_buffer(bolt_buffer_t *buf) {
 
 uint32_t bolt_crc32(uint32_t initial, const uint8_t *data, size_t length) {
     if (!data || length == 0) {
-        return (uint32_t)crc32_z((uLong)initial, Z_NULL, 0);
+        return initial;
     }
     return (uint32_t)crc32_z((uLong)initial, data, (z_size_t)length);
 }
@@ -100,12 +101,49 @@ uint32_t bolt_crc32(uint32_t initial, const uint8_t *data, size_t length) {
 
 typedef struct {
     int is_file;
+    int is_null;
+    int track_crc;
     FILE *fp;
     dyn_buf_t buf;
+    uint32_t crc;
+    uint64_t bytes_written;
+    uint64_t output_limit; /* 0 means unspecified unless exact_size is set */
+    int exact_size;
+    int size_exceeded;
+    int stop_on_limit;
+    int limit_reached;
 } bolt_sink_t;
 
 static int sink_write(bolt_sink_t *sink, const uint8_t *data, size_t len) {
     if (len == 0) return 0;
+    if (sink->stop_on_limit) {
+        if (sink->bytes_written >= sink->output_limit) {
+            sink->limit_reached = 1;
+            return -1;
+        }
+        uint64_t room = sink->output_limit - sink->bytes_written;
+        size_t keep = (uint64_t)len < room ? len : (size_t)room;
+        if (dyn_buf_append(&sink->buf, data, keep) != 0) {
+            return -1;
+        }
+        sink->bytes_written += (uint64_t)keep;
+        if (sink->bytes_written >= sink->output_limit) {
+            sink->limit_reached = 1;
+            return -1;
+        }
+        return 0;
+    }
+    if (sink->exact_size && (uint64_t)len > sink->output_limit - sink->bytes_written) {
+        sink->size_exceeded = 1;
+        return -1;
+    }
+    if (sink->track_crc) {
+        sink->crc = bolt_crc32(sink->crc, data, len);
+    }
+    sink->bytes_written += (uint64_t)len;
+    if (sink->is_null) {
+        return 0;
+    }
     if (sink->is_file) {
         return fwrite(data, 1, len, sink->fp) == len ? 0 : -1;
     }
@@ -193,7 +231,9 @@ static bolt_status_t run_compress_deflate(
     bolt_source_t *src,
     bolt_sink_t *sink,
     bolt_container_t container,
-    int32_t level
+    int32_t level,
+    const char *gzip_name,
+    uint32_t gzip_mtime
 ) {
     int lvl = clamp_i32(level, 0, 9);
     int window_bits = (container == BOLT_CONTAINER_GZIP) ? (MAX_WBITS + 16) : (-MAX_WBITS);
@@ -203,6 +243,15 @@ static bolt_status_t run_compress_deflate(
     int zret = deflateInit2(&strm, lvl, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY);
     if (zret != Z_OK) {
         return status_err(zret, "zlib deflateInit2 failed", strm.msg);
+    }
+
+    gz_header gz_hdr;
+    if (container == BOLT_CONTAINER_GZIP && gzip_name && gzip_name[0] != '\0') {
+        memset(&gz_hdr, 0, sizeof(gz_hdr));
+        gz_hdr.name = (Bytef *)gzip_name;
+        gz_hdr.time = (uLong)gzip_mtime;
+        gz_hdr.os = 3; /* Unix */
+        deflateSetHeader(&strm, &gz_hdr);
     }
 
     uint8_t *in_buf = (uint8_t *)malloc(BOLT_CHUNK_SIZE);
@@ -424,11 +473,15 @@ cleanup:
     return res;
 }
 
-static uint32_t recommended_mt_workers(uint32_t max_cap) {
-    long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cores <= 1) return 1;
-    uint32_t c = (uint32_t)cores;
-    return c > max_cap ? max_cap : c;
+static uint32_t resolve_mt_workers(int32_t requested_workers, uint32_t max_cap) {
+    uint32_t hw = bolt_active_cores();
+    uint32_t effective_cap = hw < max_cap ? hw : max_cap;
+    if (effective_cap < 1) effective_cap = 1;
+    if (requested_workers <= 0) {
+        return effective_cap;
+    }
+    uint32_t req = (uint32_t)requested_workers;
+    return req < effective_cap ? req : effective_cap;
 }
 
 uint32_t bolt_active_cores(void) {
@@ -436,15 +489,15 @@ uint32_t bolt_active_cores(void) {
     return cores > 0 ? (uint32_t)cores : 1;
 }
 
-static bolt_status_t run_compress_zstd(bolt_source_t *src, bolt_sink_t *sink, int32_t level, int allow_mt) {
+static bolt_status_t run_compress_zstd(bolt_source_t *src, bolt_sink_t *sink, int32_t level, int32_t max_workers) {
     int lvl = clamp_i32(level, 1, ZSTD_maxCLevel());
     ZSTD_CCtx *cctx = ZSTD_createCCtx();
     if (!cctx) return status_err(ENOMEM, "ZSTD_createCCtx failed", NULL);
 
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, lvl);
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
-    if (allow_mt && src->total_bytes > 512 * 1024) {
-        uint32_t workers = recommended_mt_workers(16);
+    if (max_workers != 1 && src->total_bytes > 512 * 1024) {
+        uint32_t workers = resolve_mt_workers(max_workers, 16);
         if (workers > 1) {
             ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, (int)workers);
         }
@@ -549,24 +602,28 @@ cleanup:
     return res;
 }
 
-static bolt_status_t run_compress_xz(bolt_source_t *src, bolt_sink_t *sink, int32_t level, int allow_mt) {
+static bolt_status_t run_compress_xz(bolt_source_t *src, bolt_sink_t *sink, int32_t level, int32_t max_workers) {
     uint32_t preset = (uint32_t)clamp_i32(level, 0, 9);
     lzma_stream strm = LZMA_STREAM_INIT;
     lzma_ret lret = LZMA_OK;
 
-    if (allow_mt && src->total_bytes > 512 * 1024) {
+    if (max_workers != 1 && src->total_bytes > 512 * 1024) {
         uint32_t max_threads = preset >= 7 ? 8 : 16;
-        uint32_t threads = recommended_mt_workers(max_threads);
-        lzma_mt mt = {
-            .flags = 0,
-            .threads = threads,
-            .block_size = 0,
-            .timeout = 0,
-            .preset = preset,
-            .filters = NULL,
-            .check = LZMA_CHECK_CRC64
-        };
-        lret = lzma_stream_encoder_mt(&strm, &mt);
+        uint32_t threads = resolve_mt_workers(max_workers, max_threads);
+        if (threads > 1) {
+            lzma_mt mt = {
+                .flags = 0,
+                .threads = threads,
+                .block_size = 0,
+                .timeout = 0,
+                .preset = preset,
+                .filters = NULL,
+                .check = LZMA_CHECK_CRC64
+            };
+            lret = lzma_stream_encoder_mt(&strm, &mt);
+        } else {
+            lret = lzma_easy_encoder(&strm, preset, LZMA_CHECK_CRC64);
+        }
     } else {
         lret = lzma_easy_encoder(&strm, preset, LZMA_CHECK_CRC64);
     }
@@ -621,7 +678,7 @@ static bolt_status_t run_compress_xz(bolt_source_t *src, bolt_sink_t *sink, int3
 
 static bolt_status_t run_decompress_xz(bolt_source_t *src, bolt_sink_t *sink) {
     lzma_stream strm = LZMA_STREAM_INIT;
-    lzma_ret lret = lzma_stream_decoder(&strm, UINT64_MAX, LZMA_CONCATENATED);
+    lzma_ret lret = lzma_stream_decoder(&strm, UINT64_C(256) * 1024 * 1024, LZMA_CONCATENATED);
     if (lret != LZMA_OK) {
         return status_err((int32_t)lret, "liblzma decoder init failed", NULL);
     }
@@ -807,19 +864,21 @@ static bolt_status_t dispatch_compress(
     int32_t level,
     bolt_source_t *src,
     bolt_sink_t *sink,
-    int allow_mt
+    int32_t max_workers,
+    const char *gzip_name,
+    uint32_t gzip_mtime
 ) {
     switch (algo) {
         case BOLT_ALGO_STORE:
             return run_compress_store(src, sink);
         case BOLT_ALGO_DEFLATE:
-            return run_compress_deflate(src, sink, container, level);
+            return run_compress_deflate(src, sink, container, level, gzip_name, gzip_mtime);
         case BOLT_ALGO_BZIP2:
             return run_compress_bzip2(src, sink, level);
         case BOLT_ALGO_ZSTD:
-            return run_compress_zstd(src, sink, level, allow_mt);
+            return run_compress_zstd(src, sink, level, max_workers);
         case BOLT_ALGO_XZ:
-            return run_compress_xz(src, sink, level, allow_mt);
+            return run_compress_xz(src, sink, level, max_workers);
         case BOLT_ALGO_LZ4:
             return run_compress_lz4(src, sink, level);
         default:
@@ -886,6 +945,30 @@ bolt_status_t bolt_compress_buffer_mt(
     bolt_control_cb control_cb,
     void *ctx
 ) {
+    return bolt_compress_buffer_workers(
+        algo,
+        container,
+        level,
+        input,
+        input_len,
+        output,
+        allow_mt ? 0 : 1,
+        control_cb,
+        ctx
+    );
+}
+
+bolt_status_t bolt_compress_buffer_workers(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    int32_t level,
+    const uint8_t *input,
+    size_t input_len,
+    bolt_buffer_t *output,
+    int32_t max_workers,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
     if (!output) return status_err(EINVAL, "Output pointer is NULL", NULL);
     output->data = NULL;
     output->size = 0;
@@ -908,7 +991,7 @@ bolt_status_t bolt_compress_buffer_mt(
         .control_ctx = ctx
     };
 
-    bolt_sink_t sink;
+    bolt_sink_t sink = {0};
     sink.is_file = 0;
     sink.fp = NULL;
     size_t initial = input_len > 0 ? (input_len < 4096 ? 4096 : input_len / 2 + 1024) : 1024;
@@ -916,7 +999,8 @@ bolt_status_t bolt_compress_buffer_mt(
         return status_err(ENOMEM, "Out of memory", NULL);
     }
 
-    bolt_status_t status = dispatch_compress(algo, container, level, &src, &sink, allow_mt ? 1 : 0);
+    int32_t sanitized_workers = max_workers < 0 ? 0 : max_workers;
+    bolt_status_t status = dispatch_compress(algo, container, level, &src, &sink, sanitized_workers, NULL, 0);
     if (status.code != 0) {
         dyn_buf_free(&sink.buf);
         return status;
@@ -924,6 +1008,13 @@ bolt_status_t bolt_compress_buffer_mt(
 
     output->data = sink.buf.data;
     output->size = sink.buf.size;
+    return status;
+}
+
+static bolt_status_t finish_decompression(bolt_status_t status, const bolt_sink_t *sink) {
+    if (sink->size_exceeded || (status.code == 0 && sink->exact_size && sink->bytes_written != sink->output_limit)) {
+        return status_err(EINVAL, "Decoded size does not match the declared entry size", NULL);
+    }
     return status;
 }
 
@@ -935,7 +1026,7 @@ bolt_status_t bolt_decompress_buffer(
     size_t expected_output_len,
     bolt_buffer_t *output
 ) {
-    return bolt_decompress_buffer_ex(algo, container, input, input_len, expected_output_len, output, NULL, NULL);
+    return bolt_decompress_buffer_ex(algo, container, input, input_len, expected_output_len, UINT64_MAX, output, NULL, NULL);
 }
 
 bolt_status_t bolt_decompress_buffer_ex(
@@ -944,6 +1035,7 @@ bolt_status_t bolt_decompress_buffer_ex(
     const uint8_t *input,
     size_t input_len,
     size_t expected_output_len,
+    uint64_t exact_output_len,
     bolt_buffer_t *output,
     bolt_control_cb control_cb,
     void *ctx
@@ -955,12 +1047,6 @@ bolt_status_t bolt_decompress_buffer_ex(
     if (input_len > 0 && !input) {
         return status_err(EINVAL, "Input pointer is NULL", NULL);
     }
-    if (algo == BOLT_ALGO_STORE && input_len == 0) {
-        output->data = (uint8_t *)malloc(1);
-        output->size = 0;
-        return status_ok();
-    }
-
     bolt_source_t src = {
         .is_file = 0,
         .fp = NULL,
@@ -975,16 +1061,19 @@ bolt_status_t bolt_decompress_buffer_ex(
         .control_ctx = ctx
     };
 
-    bolt_sink_t sink;
-    sink.is_file = 0;
-    sink.fp = NULL;
-    size_t initial = expected_output_len > 0 ? expected_output_len : (input_len * 2 + 1024);
-    if (initial > 64 * 1024 * 1024) initial = 64 * 1024 * 1024;
+    bolt_sink_t sink = {0};
+    sink.output_limit = exact_output_len;
+    sink.exact_size = exact_output_len != UINT64_MAX;
+    const size_t max_initial = 64 * 1024 * 1024;
+    size_t initial = expected_output_len > 0 ? expected_output_len
+        : (input_len > (max_initial - 1024) / 2 ? max_initial : input_len * 2 + 1024);
+    if (initial > max_initial) initial = max_initial;
+    if (sink.exact_size && exact_output_len < initial) initial = (size_t)exact_output_len;
     if (dyn_buf_init(&sink.buf, initial) != 0) {
         return status_err(ENOMEM, "Out of memory", NULL);
     }
 
-    bolt_status_t status = dispatch_decompress(algo, container, &src, &sink);
+    bolt_status_t status = finish_decompression(dispatch_decompress(algo, container, &src, &sink), &sink);
     if (status.code != 0) {
         dyn_buf_free(&sink.buf);
         return status;
@@ -992,6 +1081,62 @@ bolt_status_t bolt_decompress_buffer_ex(
 
     output->data = sink.buf.data;
     output->size = sink.buf.size;
+    return status;
+}
+
+static bolt_status_t run_compress_file_internal(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    int32_t level,
+    const char *src_path,
+    const char *dst_path,
+    int32_t max_workers,
+    const char *gzip_name,
+    uint32_t gzip_mtime,
+    bolt_progress_cb progress_cb,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
+    if (!src_path || !dst_path) return status_err(EINVAL, "Invalid path", NULL);
+
+    struct stat st;
+    if (stat(src_path, &st) != 0) {
+        return status_err(errno, "Cannot stat input file", strerror(errno));
+    }
+
+    FILE *in_fp = fopen(src_path, "rb");
+    if (!in_fp) return status_err(errno, "Cannot open input file", strerror(errno));
+
+    FILE *out_fp = fopen(dst_path, "wb");
+    if (!out_fp) {
+        fclose(in_fp);
+        return status_err(errno, "Cannot create output file", strerror(errno));
+    }
+
+    bolt_source_t src = {
+        .is_file = 1,
+        .fp = in_fp,
+        .buf = NULL,
+        .buf_len = 0,
+        .buf_pos = 0,
+        .total_bytes = (uint64_t)st.st_size,
+        .bytes_read = 0,
+        .progress_cb = progress_cb,
+        .progress_ctx = ctx,
+        .control_cb = control_cb,
+        .control_ctx = ctx
+    };
+    bolt_sink_t sink = { .is_file = 1, .fp = out_fp };
+
+    int32_t sanitized_workers = max_workers < 0 ? 0 : max_workers;
+    bolt_status_t status = dispatch_compress(algo, container, level, &src, &sink, sanitized_workers, gzip_name, gzip_mtime);
+    fclose(in_fp);
+    if (fclose(out_fp) != 0 && status.code == 0) {
+        status = status_err(errno, "Failed closing output file", strerror(errno));
+    }
+    if (status.code != 0) {
+        unlink(dst_path);
+    }
     return status;
 }
 
@@ -1004,7 +1149,51 @@ bolt_status_t bolt_compress_file(
     bolt_progress_cb progress_cb,
     void *ctx
 ) {
-    if (!src_path || !dst_path) return status_err(EINVAL, "Invalid path", NULL);
+    return run_compress_file_internal(algo, container, level, src_path, dst_path, 0, NULL, 0, progress_cb, NULL, ctx);
+}
+
+bolt_status_t bolt_compress_file_workers(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    int32_t level,
+    const char *src_path,
+    const char *dst_path,
+    int32_t max_workers,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
+    return run_compress_file_internal(algo, container, level, src_path, dst_path, max_workers, NULL, 0, NULL, control_cb, ctx);
+}
+
+bolt_status_t bolt_compress_gzip_file_named(
+    int32_t level,
+    const char *src_path,
+    const char *dst_path,
+    const char *gzip_name,
+    uint32_t gzip_mtime,
+    int32_t max_workers,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
+    return run_compress_file_internal(BOLT_ALGO_DEFLATE, BOLT_CONTAINER_GZIP, level, src_path, dst_path, max_workers, gzip_name, gzip_mtime, NULL, control_cb, ctx);
+}
+
+static bolt_status_t run_decompress_file_internal(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    const char *src_path,
+    const char *dst_path,
+    int is_verify_only,
+    uint32_t *out_crc32,
+    uint64_t *out_uncompressed_size,
+    uint64_t exact_output_len,
+    bolt_progress_cb progress_cb,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
+    if (!src_path || (!is_verify_only && !dst_path)) {
+        return status_err(EINVAL, "Invalid path", NULL);
+    }
 
     struct stat st;
     if (stat(src_path, &st) != 0) {
@@ -1014,10 +1203,13 @@ bolt_status_t bolt_compress_file(
     FILE *in_fp = fopen(src_path, "rb");
     if (!in_fp) return status_err(errno, "Cannot open input file", strerror(errno));
 
-    FILE *out_fp = fopen(dst_path, "wb");
-    if (!out_fp) {
-        fclose(in_fp);
-        return status_err(errno, "Cannot create output file", strerror(errno));
+    FILE *out_fp = NULL;
+    if (!is_verify_only) {
+        out_fp = fopen(dst_path, "wb");
+        if (!out_fp) {
+            fclose(in_fp);
+            return status_err(errno, "Cannot create output file", strerror(errno));
+        }
     }
 
     bolt_source_t src = {
@@ -1029,17 +1221,34 @@ bolt_status_t bolt_compress_file(
         .total_bytes = (uint64_t)st.st_size,
         .bytes_read = 0,
         .progress_cb = progress_cb,
-        .progress_ctx = ctx
+        .progress_ctx = ctx,
+        .control_cb = control_cb,
+        .control_ctx = ctx
     };
-    bolt_sink_t sink = { .is_file = 1, .fp = out_fp };
+    bolt_sink_t sink = {
+        .is_file = is_verify_only ? 0 : 1,
+        .is_null = is_verify_only ? 1 : 0,
+        .track_crc = is_verify_only ? 1 : 0,
+        .fp = out_fp,
+        .crc = 0,
+        .bytes_written = 0,
+        .output_limit = exact_output_len,
+        .exact_size = exact_output_len != UINT64_MAX
+    };
 
-    bolt_status_t status = dispatch_compress(algo, container, level, &src, &sink, 1);
+    bolt_status_t status = finish_decompression(dispatch_decompress(algo, container, &src, &sink), &sink);
     fclose(in_fp);
-    if (fclose(out_fp) != 0 && status.code == 0) {
-        status = status_err(errno, "Failed closing output file", strerror(errno));
+    if (out_fp) {
+        if (fclose(out_fp) != 0 && status.code == 0) {
+            status = status_err(errno, "Failed closing output file", strerror(errno));
+        }
+        if (status.code != 0) {
+            unlink(dst_path);
+        }
     }
-    if (status.code != 0) {
-        unlink(dst_path);
+    if (status.code == 0) {
+        if (out_crc32) *out_crc32 = sink.crc;
+        if (out_uncompressed_size) *out_uncompressed_size = sink.bytes_written;
     }
     return status;
 }
@@ -1052,7 +1261,31 @@ bolt_status_t bolt_decompress_file(
     bolt_progress_cb progress_cb,
     void *ctx
 ) {
-    if (!src_path || !dst_path) return status_err(EINVAL, "Invalid path", NULL);
+    return run_decompress_file_internal(algo, container, src_path, dst_path, 0, NULL, NULL, UINT64_MAX, progress_cb, NULL, ctx);
+}
+
+bolt_status_t bolt_decompress_file_ex(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    const char *src_path,
+    const char *dst_path,
+    uint64_t exact_output_len,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
+    return run_decompress_file_internal(algo, container, src_path, dst_path, 0, NULL, NULL, exact_output_len, NULL, control_cb, ctx);
+}
+
+bolt_status_t bolt_decompress_file_prefix(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    const char *src_path,
+    size_t max_output_len,
+    bolt_buffer_t *output
+) {
+    if (!src_path || !output) return status_err(EINVAL, "Invalid arguments", NULL);
+    output->data = NULL;
+    output->size = 0;
 
     struct stat st;
     if (stat(src_path, &st) != 0) {
@@ -1062,12 +1295,6 @@ bolt_status_t bolt_decompress_file(
     FILE *in_fp = fopen(src_path, "rb");
     if (!in_fp) return status_err(errno, "Cannot open input file", strerror(errno));
 
-    FILE *out_fp = fopen(dst_path, "wb");
-    if (!out_fp) {
-        fclose(in_fp);
-        return status_err(errno, "Cannot create output file", strerror(errno));
-    }
-
     bolt_source_t src = {
         .is_file = 1,
         .fp = in_fp,
@@ -1076,20 +1303,47 @@ bolt_status_t bolt_decompress_file(
         .buf_pos = 0,
         .total_bytes = (uint64_t)st.st_size,
         .bytes_read = 0,
-        .progress_cb = progress_cb,
-        .progress_ctx = ctx
+        .progress_cb = NULL,
+        .progress_ctx = NULL,
+        .control_cb = NULL,
+        .control_ctx = NULL
     };
-    bolt_sink_t sink = { .is_file = 1, .fp = out_fp };
+
+    bolt_sink_t sink = {0};
+    sink.output_limit = (uint64_t)max_output_len;
+    sink.stop_on_limit = 1;
+    size_t initial = max_output_len > 0 ? max_output_len : 1;
+    if (dyn_buf_init(&sink.buf, initial) != 0) {
+        fclose(in_fp);
+        return status_err(ENOMEM, "Out of memory", NULL);
+    }
 
     bolt_status_t status = dispatch_decompress(algo, container, &src, &sink);
     fclose(in_fp);
-    if (fclose(out_fp) != 0 && status.code == 0) {
-        status = status_err(errno, "Failed closing output file", strerror(errno));
+    if (sink.limit_reached) {
+        status = status_ok();
     }
     if (status.code != 0) {
-        unlink(dst_path);
+        dyn_buf_free(&sink.buf);
+        return status;
     }
+
+    output->data = sink.buf.data;
+    output->size = sink.buf.size;
     return status;
+}
+
+bolt_status_t bolt_verify_file(
+    bolt_algo_t algo,
+    bolt_container_t container,
+    const char *src_path,
+    uint32_t *out_crc32,
+    uint64_t *out_uncompressed_size,
+    uint64_t exact_output_len,
+    bolt_control_cb control_cb,
+    void *ctx
+) {
+    return run_decompress_file_internal(algo, container, src_path, NULL, 1, out_crc32, out_uncompressed_size, exact_output_len, NULL, control_cb, ctx);
 }
 
 const char *bolt_zlib_version(void) { return zlibVersion(); }
