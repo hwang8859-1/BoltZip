@@ -2,6 +2,22 @@
 
 All notable changes to **BoltZip** will be documented in this file.
 
+
+## [0.9.4 (legacy/macos-12)] - Unreleased
+
+### Added
+- Backport current 1.0.6 archive, desktop, CLI and seven-tool MCP functionality to macOS 12+ Universal ARM/Intel builds.
+- Include streaming large-file I/O, safe symlinks, ZIP/JAR/APK text editing and replacement, encrypted/split 7z creation and reading, non-split 7z editing, encrypted/solid RAR reading, damaged ZIP recovery, standalone Gzip/XZ, glob exclusions, nested archives, Finder drag-out, and in-app updates.
+- Include the independent ZIP recovery menu, damaged-ZIP guidance, MCP setup sheet, Dock icon styles and animation, and localized Finder actions.
+
+### Fixed
+- Backport transactional extraction/publication, source archive and volume protection, keep-both name allocation, duplicate entry handling, decoded-size checks, missing RAR/7z volume guards, export/drag-out/edit password retries, safe CLI password input, split-size overflow checks, and update download safeguards.
+- Replace newer Observation, locking, window, keyboard and presentation APIs with macOS 12 implementations or guarded fallbacks; preserve native Liquid Glass on macOS 26+.
+- Restrict compatibility updates to 0.9.x Universal DMGs. Include both architectures in the embedded 7-Zip, Finder extension and Dock plug-in; always include a classic ICNS fallback.
+
+### Validation
+- Run the inherited regression suite and compatibility-specific updater/HUD tests, plus Universal packaging and binary deployment-target checks. See COMPATIBILITY_PARITY_20261201.md for the current results and remaining device validation.
+
 ## [0.9.3] - 2026-11-18
 
 ### Fixed (`legacy/macos-12` Universal Compatibility Hotfix)

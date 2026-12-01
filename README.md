@@ -17,6 +17,13 @@
 
 **BoltZip v0.9.3** 是面向 **macOS 12 Monterey ~ macOS 26+（Universal：`arm64` + Intel `x86_64`）** 的开源长期兼容性分支（新特性主线 `main` 自 `v1.0.0` 起专攻 Apple Silicon + macOS 26+）。它融合了 Windows 经典压缩工具（7-Zip / WinZip / Bandizip）的高效交互与 macOS 原生体验（macOS 26+ 启用 **Liquid Glass 液态玻璃**，macOS 12–15 自动禁用玻璃效果并回退为原生纯色卡片），告别双击即全量解压一地的传统体验。
 
+## 兼容版 0.9.4 候选版（尚未发布）
+
+本分支已移植高版本 1.0.6 的当前功能与缺陷修复，保留 macOS 12+ 和 Universal 双架构。新增 7z 加密与分卷读写、非分卷 7z 编辑、ZIP/JAR/APK 文本编辑和文件替换、损坏 ZIP 恢复、单文件 Gzip/XZ、拖出与嵌套归档、应用内更新及 `boltzip mcp` 的 7 项工具。已同步解压覆盖、源卷保护、缺卷、密码重试及 CLI 参数溢出修复。
+
+移植范围与验证结果见 [兼容版差异分析](COMPATIBILITY_PARITY_20261201.md)。0.9.3 仍是已发布兼容版；0.9.4 须经本地验收后发布。构建候选包使用 `./Scripts/build_app.sh --app-only --no-register`，检查双架构使用 `./Scripts/verify_compatibility.sh`。
+
+
 ## ✨ 核心特性
 
 - **自动删除 `.DS_Store` 等 Mac 隐藏垃圾文件**：打包创建、ZIP 包内追加文件以及解压提取时默认自动剔除 `.DS_Store`、`__MACOSX`、`._*`、`.Spotlight-V100`、`.Trashes` 等系统元文件，发给 Windows/Linux 用户不再污染目录，Smart 解压也不受 `__MACOSX` 干扰（CLI 可用 `--keep-junk` 按需保留）。
@@ -27,7 +34,7 @@
 - **液态玻璃 & 旧版原生适配**：
   - macOS 26+ 支持窗口半透明开关与背景不透明度精细调节（25% – 100%）；macOS 12–15 自动禁用玻璃效果并回退原生界面；
   - 欢迎页各板块（访达提示条、功能卡片、最近列表）与侧栏摘要、底部状态栏均支持独立隐藏；
-  - 窗口最小可自由缩至 `380 × 285` 迷你拖拽浮窗，低高度下自动收起次要面板只留主拖拽区。
+  - 窗口最小可自由缩至 `336 × 232` 迷你拖拽浮窗，低高度下自动收起次要面板只留主拖拽区。
 - **自然多语言适配**：支持跟随系统语言或即时切换 **简体中文 / 繁體中文 / English / 日本語**。
 - **全开源多算法内核**（静态编译 Universal `arm64 + x86_64` 版 `zlib`、`libzstd`、`liblzma`、`libbz2`、`liblz4` 与 `libarchive`，零第三方动态库依赖，支持 `.rar/.7z/.iso/.cab/.xar`）。
 - **跨平台安全与痛点修复**：
@@ -38,7 +45,7 @@
 ## 🚀 快速开始
 
 ```bash
-git clone https://github.com/hwang8859-1/BoltZip.git
+git clone --branch legacy/macos-12 https://github.com/hwang8859-1/BoltZip.git
 cd BoltZip
 
 # 1. 运行单元测试
