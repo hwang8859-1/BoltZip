@@ -3,57 +3,16 @@ import Foundation
 
 public enum ExtendedArchiveDriver {
     public static func resolveVolumePaths(for url: URL, format: ArchiveFormat) -> [String] {
-        guard format == .rar else { return [url.path] }
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        let fileName = url.lastPathComponent
-        let lower = fileName.lowercased()
-
-        // Modern multi-volume RAR: archive.part1.rar, archive.part2.rar, ...
-        if lower.hasSuffix(".rar"),
-           let range = fileName.range(of: #"\.part\d+\.rar$"#, options: [.regularExpression, .caseInsensitive]) {
-            let stemPrefix = String(fileName[..<range.lowerBound])
-            if let contents = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                let matched: [(Int, String)] = contents.compactMap { candidate in
-                    let cname = candidate.lastPathComponent
-                    guard let cr = cname.range(of: #"\.part(\d+)\.rar$"#, options: [.regularExpression, .caseInsensitive]) else {
-                        return nil
-                    }
-                    guard String(cname[..<cr.lowerBound]).caseInsensitiveCompare(stemPrefix) == .orderedSame else {
-                        return nil
-                    }
-                    let tail = cname[cr]
-                    let digits = tail.dropFirst(5).dropLast(4)
-                    guard let num = Int(digits) else { return nil }
-                    return (num, candidate.path)
-                }.sorted { $0.0 < $1.0 }
-                if !matched.isEmpty {
-                    return matched.map(\.1)
-                }
-            }
+        switch format {
+        case .rar:
+            guard let volumes = try? RARVolumeDiscovery.resolve(url) else { return [url.path] }
+            return volumes.paths
+        case .sevenZip:
+            guard let volumes = try? SevenZipVolumeDiscovery.resolve(url) else { return [url.path] }
+            return volumes.paths
+        default:
+            return [url.path]
         }
-
-        // Legacy multi-volume RAR: archive.rar, archive.r00, archive.r01, ...
-        let ext = url.pathExtension.lowercased()
-        let isLegacySplitPart = (ext.count == 3 && ext.hasPrefix("r") && Int(ext.dropFirst()) != nil)
-        if ext == "rar" || isLegacySplitPart {
-            let stemURL = url.deletingPathExtension()
-            let primaryURL = stemURL.appendingPathExtension("rar")
-            if fm.fileExists(atPath: primaryURL.path) {
-                var volumes = [primaryURL.path]
-                for idx in 0...99 {
-                    let partExt = String(format: "r%02d", idx)
-                    let partURL = stemURL.appendingPathExtension(partExt)
-                    guard fm.fileExists(atPath: partURL.path) else { break }
-                    volumes.append(partURL.path)
-                }
-                if volumes.count > 1 {
-                    return volumes
-                }
-            }
-        }
-
-        return [url.path]
     }
 
     public static func listEntries(
@@ -61,6 +20,128 @@ public enum ExtendedArchiveDriver {
         format: ArchiveFormat,
         encoding: FilenameEncodingOption = .auto,
         password: String? = nil
+    ) throws -> [ArchiveEntry] {
+        switch format {
+        case .rar: return try openRAR(at: url, encoding: encoding, password: password).entries
+        case .sevenZip: return try openSevenZip(at: url, encoding: encoding, password: password).entries
+        default:
+            return try listNativeEntries(at: url, format: format, encoding: encoding, password: password)
+        }
+    }
+
+    struct RARContents {
+        let entries: [ArchiveEntry]
+        let sourceURL: URL
+        let isSplitVolume: Bool
+        let needsSevenZip: Bool
+        let linkTargets: [String: String]
+        let hardLinkTargets: [String: String]
+        let volumeURLs: [URL]
+    }
+
+    static func openRAR(at url: URL, encoding: FilenameEncodingOption, password: String?,
+                        controller: ArchiveTaskController? = nil) throws -> RARContents {
+        try controller?.checkpoint()
+        let volumes = try rarVolumes(at: url, password: password, controller: controller)
+
+        var catalog: SevenZipArchiveListing.Catalog?
+        if !volumes.isSplitVolume && !volumes.isLegacySolid && !volumes.needsVolumeProbe {
+            if volumes.isRAR5 {
+                // Some versions of libarchive miss encryption in RAR5 file headers.
+                catalog = try SevenZipArchiveListing.catalog(archiveURL: volumes.first, password: nil, format: .rar,
+                                                             controller: controller)
+            }
+            // Keep the native filename encoding and metadata for ordinary single-volume RAR.
+            if catalog?.entries.contains(where: \.isEncrypted) != true, catalog?.hardLinkTargets.isEmpty != false,
+               let nativeEntries = try? listNativeEntries(at: volumes.first, format: .rar, encoding: encoding, password: nil),
+               !nativeEntries.contains(where: \.isEncrypted) {
+                return RARContents(entries: nativeEntries, sourceURL: volumes.first, isSplitVolume: false,
+                                   needsSevenZip: false, linkTargets: [:], hardLinkTargets: [:], volumeURLs: [url])
+            }
+        }
+
+        let compatible = try catalog ?? SevenZipArchiveListing.catalog(archiveURL: volumes.first, password: password, format: .rar,
+                                                                         controller: controller)
+        return RARContents(entries: compatible.entries, sourceURL: volumes.first,
+                           isSplitVolume: volumes.isSplitVolume, needsSevenZip: true,
+                           linkTargets: compatible.linkTargets, hardLinkTargets: compatible.hardLinkTargets,
+                           volumeURLs: volumes.paths.map { URL(fileURLWithPath: $0) } + [url])
+    }
+
+    static func rarVolumes(at url: URL, password: String?, controller: ArchiveTaskController? = nil) throws
+        -> RARVolumeDiscovery.VolumeSet {
+        let volumes = try RARVolumeDiscovery.resolve(url)
+        if volumes.needsVolumeProbe,
+           try SevenZipArchiveListing.rarHasVolumes(archiveURL: volumes.first, password: password,
+                                                    allowPartialVolumeInfo: true, controller: controller) {
+            return try RARVolumeDiscovery.resolve(url, confirmedMultiVolume: true)
+        }
+        return volumes
+    }
+
+    struct SevenZipContents {
+        let entries: [ArchiveEntry]
+        let sourceURL: URL
+        let isSplitVolume: Bool
+        let needsSevenZip: Bool
+        let linkTargets: [String: String]
+        let hardLinkTargets: [String: String]
+        let volumeURLs: [URL]
+    }
+
+    static func openSevenZip(at url: URL, encoding: FilenameEncodingOption, password: String?,
+                             controller: ArchiveTaskController? = nil) throws -> SevenZipContents {
+        try controller?.checkpoint()
+        let volumes = try SevenZipVolumeDiscovery.resolve(url)
+        let volumeURLs = volumes.paths.map { URL(fileURLWithPath: $0) } + [url]
+        if volumes.isSplitVolume {
+            let catalog = try SevenZipArchiveListing.catalog(
+                archiveURL: volumes.first, password: password, format: .sevenZip,
+                allowSplitVolumes: true, controller: controller
+            )
+            return SevenZipContents(
+                entries: catalog.entries, sourceURL: volumes.first, isSplitVolume: true,
+                needsSevenZip: true, linkTargets: catalog.linkTargets,
+                hardLinkTargets: catalog.hardLinkTargets, volumeURLs: volumeURLs
+            )
+        }
+
+        let entries: [ArchiveEntry]
+        do {
+            entries = try listNativeEntries(at: volumes.first, format: .sevenZip, encoding: encoding, password: nil)
+        } catch BoltZipError.passwordRequired {
+            let catalog = try SevenZipArchiveListing.catalog(
+                archiveURL: volumes.first, password: password, format: .sevenZip,
+                allowSplitVolumes: false, controller: controller
+            )
+            return SevenZipContents(
+                entries: catalog.entries, sourceURL: volumes.first, isSplitVolume: false,
+                needsSevenZip: true, linkTargets: catalog.linkTargets,
+                hardLinkTargets: catalog.hardLinkTargets, volumeURLs: volumeURLs
+            )
+        }
+        if entries.contains(where: \.isEncrypted) {
+            let catalog = try SevenZipArchiveListing.catalog(
+                archiveURL: volumes.first, password: nil, format: .sevenZip,
+                allowSplitVolumes: false, controller: controller
+            )
+            return SevenZipContents(
+                entries: catalog.entries, sourceURL: volumes.first, isSplitVolume: false,
+                needsSevenZip: true, linkTargets: catalog.linkTargets,
+                hardLinkTargets: catalog.hardLinkTargets, volumeURLs: volumeURLs
+            )
+        }
+        return SevenZipContents(
+            entries: entries, sourceURL: volumes.first, isSplitVolume: false,
+            needsSevenZip: false, linkTargets: [:], hardLinkTargets: [:], volumeURLs: volumeURLs
+        )
+    }
+
+    private static func listNativeEntries(
+        at url: URL,
+        format: ArchiveFormat,
+        encoding: FilenameEncodingOption,
+        password: String?
     ) throws -> [ArchiveEntry] {
         final class ListState {
             let format: ArchiveFormat
@@ -74,7 +155,7 @@ public enum ExtendedArchiveDriver {
         }
 
         let state = ListState(format: format, encoding: encoding)
-        let volumePaths = resolveVolumePaths(for: url, format: format)
+        let volumePaths = [url.path]
         var errBuf = [CChar](repeating: 0, count: 512)
 
         let rc: Int32 = withCStringArray(volumePaths) { cPaths, count in
@@ -151,23 +232,46 @@ public enum ExtendedArchiveDriver {
         format: ArchiveFormat? = nil,
         path: String,
         password: String? = nil,
-        encoding: FilenameEncodingOption = .auto
+        encoding: FilenameEncodingOption = .auto,
+        exactOutputSize: UInt64? = nil
     ) throws -> Data {
+        let resolvedFormat = try format ?? ArchiveFormat.detectForReading(from: url) ?? ArchiveFormat.detect(from: url) ?? .sevenZip
+        if resolvedFormat == .rar {
+            let rar = try openRAR(at: url, encoding: encoding, password: password)
+            if rar.needsSevenZip {
+                return try SevenZipArchiveReader.readEntry(at: rar.sourceURL, path: path, entries: rar.entries,
+                                                             password: password, exactOutputSize: exactOutputSize, format: .rar,
+                                                             hardLinkTargets: rar.hardLinkTargets)
+            }
+        }
+        if resolvedFormat == .sevenZip {
+            let sevenZip = try openSevenZip(at: url, encoding: encoding, password: password)
+            if sevenZip.needsSevenZip {
+                return try SevenZipArchiveReader.readEntry(
+                    at: sevenZip.sourceURL, path: path, entries: sevenZip.entries,
+                    password: password, exactOutputSize: exactOutputSize, format: .sevenZip,
+                    allowSplitVolumes: sevenZip.isSplitVolume, hardLinkTargets: sevenZip.hardLinkTargets
+                )
+            }
+        }
         final class ReadState {
             let targetPath: String
             let encoding: FilenameEncodingOption
             var matched = false
+            var sizeMismatch = false
             var data = Data()
 
-            init(targetPath: String, encoding: FilenameEncodingOption) {
+            let exactOutputSize: UInt64?
+
+            init(targetPath: String, encoding: FilenameEncodingOption, exactOutputSize: UInt64?) {
                 self.targetPath = ArchiveEntry.normalizePath(targetPath, isDirectory: false)
                 self.encoding = encoding
+                self.exactOutputSize = exactOutputSize
             }
         }
 
-        let resolvedFormat = format ?? ArchiveFormat.detect(from: url) ?? .sevenZip
-        let state = ReadState(targetPath: path, encoding: encoding)
-        let volumePaths = resolveVolumePaths(for: url, format: resolvedFormat)
+        let state = ReadState(targetPath: path, encoding: encoding, exactOutputSize: exactOutputSize)
+        let volumePaths = [url.path]
         var errBuf = [CChar](repeating: 0, count: 512)
 
         let rc: Int32 = withCStringArray(volumePaths) { cPaths, count in
@@ -198,6 +302,11 @@ public enum ExtendedArchiveDriver {
                             guard let rawCtx else { return -1 }
                             let st = Unmanaged<ReadState>.fromOpaque(rawCtx).takeUnretainedValue()
                             if let chunkPtr, chunkLen > 0 {
+                                if let exactOutputSize = st.exactOutputSize,
+                                   UInt64(chunkLen) > exactOutputSize - UInt64(st.data.count) {
+                                    st.sizeMismatch = true
+                                    return -1
+                                }
                                 st.data.append(chunkPtr, count: chunkLen)
                                 return 0
                             }
@@ -211,6 +320,9 @@ public enum ExtendedArchiveDriver {
             }
         }
 
+        if state.sizeMismatch || (rc == 0 && state.matched && exactOutputSize.map { $0 != UInt64(state.data.count) } == true) {
+            throw BoltZipError.corruptedEntry(entry: path, detail: "Decoded size does not match the declared entry size")
+        }
         try throwIfLibarchiveError(rc, errBuf: errBuf, contextName: path)
         guard state.matched else {
             throw BoltZipError.entryNotFound(path)
@@ -227,12 +339,45 @@ public enum ExtendedArchiveDriver {
         password: String? = nil,
         encoding: FilenameEncodingOption = .auto,
         stripMacJunk: Bool = true,
+        restoreSymlinks: Bool = true,
         expectedTotalBytes: UInt64 = 0,
+        exactEntrySize: UInt64? = nil,
         topLevelDirRenameMap: [String: String] = [:],
+        protectedSourcePaths: Set<String> = [],
         controller: ArchiveTaskController? = nil,
         progress: (@Sendable (OperationProgress) -> Void)? = nil
     ) throws {
         try controller?.checkpoint()
+        let resolvedFormat = try format ?? ArchiveFormat.detectForReading(from: url) ?? ArchiveFormat.detect(from: url) ?? .sevenZip
+        let protected = protectedSourcePaths.union([ArchiveExtractionDestination.pathKey(url)])
+        if resolvedFormat == .rar {
+            let rar = try openRAR(at: url, encoding: encoding, password: password, controller: controller)
+            if rar.needsSevenZip {
+                try SevenZipArchiveReader.extract(
+                    at: rar.sourceURL, entries: rar.entries, to: destinationURL, selectedPaths: selectedPaths,
+                    overwritePolicy: overwritePolicy, password: password, stripMacJunk: stripMacJunk,
+                    restoreSymlinks: restoreSymlinks, exactEntrySize: exactEntrySize, topLevelDirRenameMap: topLevelDirRenameMap,
+                    controller: controller, progress: progress, format: .rar,
+                    linkTargets: rar.linkTargets, hardLinkTargets: rar.hardLinkTargets,
+                    protectedSourcePaths: protected.union(rar.volumeURLs.map(ArchiveExtractionDestination.pathKey))
+                )
+                return
+            }
+        } else if resolvedFormat == .sevenZip {
+            let sevenZip = try openSevenZip(at: url, encoding: encoding, password: password, controller: controller)
+            if sevenZip.needsSevenZip {
+                try SevenZipArchiveReader.extract(
+                    at: sevenZip.sourceURL, entries: sevenZip.entries, to: destinationURL, selectedPaths: selectedPaths,
+                    overwritePolicy: overwritePolicy, password: password, stripMacJunk: stripMacJunk,
+                    restoreSymlinks: restoreSymlinks, exactEntrySize: exactEntrySize, topLevelDirRenameMap: topLevelDirRenameMap,
+                    controller: controller, progress: progress, format: .sevenZip,
+                    allowSplitVolumes: sevenZip.isSplitVolume, linkTargets: sevenZip.linkTargets,
+                    hardLinkTargets: sevenZip.hardLinkTargets,
+                    protectedSourcePaths: protected.union(sevenZip.volumeURLs.map(ArchiveExtractionDestination.pathKey))
+                )
+                return
+            }
+        }
         let fm = FileManager.default
         try fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
 
@@ -242,7 +387,11 @@ public enum ExtendedArchiveDriver {
             let overwritePolicy: OverwritePolicy
             let encoding: FilenameEncodingOption
             let stripMacJunk: Bool
+            let restoreSymlinks: Bool
             let expectedTotalBytes: UInt64
+            let exactEntrySize: UInt64?
+            let verifyRARSize: Bool
+            let protectedSourcePaths: Set<String>
             let renameMap: [String: String]
             let controller: ArchiveTaskController?
             let progress: (@Sendable (OperationProgress) -> Void)?
@@ -251,7 +400,9 @@ public enum ExtendedArchiveDriver {
             var activeFileHandle: FileHandle?
             var activeModDate: Date = Date()
             var activePermissions: UInt16 = 0o644
-            var activeEntryCreated = false
+            var activeStage: URL?
+            var activeEntryBytes: UInt64 = 0
+            var activeExpectedSize: UInt64?
             var activePathName: String = ""
             var processedBytes: UInt64 = 0
             var lastProgressEmitTime: CFAbsoluteTime = 0
@@ -263,7 +414,11 @@ public enum ExtendedArchiveDriver {
                 overwritePolicy: OverwritePolicy,
                 encoding: FilenameEncodingOption,
                 stripMacJunk: Bool,
+                restoreSymlinks: Bool,
                 expectedTotalBytes: UInt64,
+                exactEntrySize: UInt64?,
+                verifyRARSize: Bool,
+                protectedSourcePaths: Set<String>,
                 renameMap: [String: String],
                 controller: ArchiveTaskController?,
                 progress: (@Sendable (OperationProgress) -> Void)?
@@ -273,7 +428,11 @@ public enum ExtendedArchiveDriver {
                 self.overwritePolicy = overwritePolicy
                 self.encoding = encoding
                 self.stripMacJunk = stripMacJunk
+                self.restoreSymlinks = restoreSymlinks
                 self.expectedTotalBytes = expectedTotalBytes
+                self.exactEntrySize = exactEntrySize
+                self.verifyRARSize = verifyRARSize
+                self.protectedSourcePaths = protectedSourcePaths
                 self.renameMap = renameMap
                 self.controller = controller
                 self.progress = progress
@@ -282,27 +441,28 @@ public enum ExtendedArchiveDriver {
             func cleanupActivePartialFile() {
                 try? activeFileHandle?.close()
                 activeFileHandle = nil
-                if activeEntryCreated, let url = activeTargetURL {
-                    try? FileManager.default.removeItem(at: url)
-                }
+                if let activeStage { try? FileManager.default.removeItem(at: activeStage) }
+                activeStage = nil
                 activeTargetURL = nil
-                activeEntryCreated = false
             }
         }
 
-        let resolvedFormat = format ?? ArchiveFormat.detect(from: url) ?? .sevenZip
         let state = ExtractState(
             destinationURL: destinationURL,
             selectedPaths: selectedPaths,
             overwritePolicy: overwritePolicy,
             encoding: encoding,
             stripMacJunk: stripMacJunk,
+            restoreSymlinks: restoreSymlinks,
             expectedTotalBytes: expectedTotalBytes,
+            exactEntrySize: exactEntrySize,
+            verifyRARSize: resolvedFormat == .rar,
+            protectedSourcePaths: protected,
             renameMap: topLevelDirRenameMap,
             controller: controller,
             progress: progress
         )
-        let volumePaths = resolveVolumePaths(for: url, format: resolvedFormat)
+        let volumePaths = [url.path]
         var errBuf = [CChar](repeating: 0, count: 512)
 
         defer {
@@ -333,38 +493,49 @@ public enum ExtendedArchiveDriver {
                                     return 0
                                 }
                                 if let sel = st.selectedPaths, !sel.isEmpty,
-                                   !BoltArchiveEngine.pathMatchesSelection(normalized, selectedPaths: sel) {
+                                   !ArchiveExtractionDestination.pathMatchesSelection(normalized, selectedPaths: sel) {
                                     return 0
                                 }
 
-                                let outputPath = BoltArchiveEngine.remapTopLevelFolder(in: normalized, renameMap: st.renameMap)
-                                let initialDest = try BoltArchiveEngine.safeDestinationURL(for: outputPath, under: st.destinationURL)
-                                let fm = FileManager.default
+                                let outputPath = ArchiveExtractionDestination.remapTopLevelFolder(in: normalized, renameMap: st.renameMap)
+                                let initialDest = try ArchiveExtractionDestination.safeDestinationURL(for: outputPath, under: st.destinationURL)
 
                                 if isDir {
-                                    try fm.createDirectory(at: initialDest, withIntermediateDirectories: true)
+                                    try ArchiveExtractionDestination.assertNoSymlinkTraversal(at: initialDest, under: st.destinationURL)
+                                    try FileManager.default.createDirectory(at: initialDest, withIntermediateDirectories: true)
                                     return 0
                                 }
                                 if info.is_symlink != 0 {
+                                    if st.restoreSymlinks, let symPtr = info.symlink_target {
+                                        let target = String(cString: symPtr)
+                                        try ArchiveExtractionDestination.createSafeSymlink(
+                                            at: initialDest,
+                                            target: target,
+                                            under: st.destinationURL,
+                                            overwritePolicy: st.overwritePolicy,
+                                            protectedSourcePaths: st.protectedSourcePaths
+                                        )
+                                    }
                                     return 0
                                 }
 
-                                var finalDest = initialDest
-                                if fm.fileExists(atPath: finalDest.path) {
-                                    switch st.overwritePolicy {
-                                    case .skip:
-                                        return 0
-                                    case .overwrite:
-                                        try fm.removeItem(at: finalDest)
-                                    case .rename:
-                                        finalDest = BoltArchiveEngine.uniqueNonCollidingURL(for: initialDest)
-                                    }
+                                guard let finalDest = try ArchiveExtractionDestination.prepareExtractTargetURL(
+                                    initialURL: initialDest,
+                                    under: st.destinationURL,
+                                    policy: st.overwritePolicy
+                                ) else {
+                                    return 0
                                 }
-
-                                try fm.createDirectory(at: finalDest.deletingLastPathComponent(), withIntermediateDirectories: true)
                                 st.activeTargetURL = finalDest
-                                st.activeFileHandle = nil
-                                st.activeEntryCreated = false
+                                let stage = try ArchiveExtractionDestination.makeExtractionStage(near: finalDest, under: st.destinationURL)
+                                st.activeStage = stage
+                                let stagedFile = stage.appendingPathComponent("payload")
+                                guard FileManager.default.createFile(atPath: stagedFile.path, contents: nil) else {
+                                    throw BoltZipError.ioError("Unable to create extraction staging file")
+                                }
+                                st.activeFileHandle = try FileHandle(forWritingTo: stagedFile)
+                                st.activeEntryBytes = 0
+                                st.activeExpectedSize = st.exactEntrySize ?? (st.verifyRARSize ? info.size : nil)
                                 st.activeModDate = info.mtime > 0 ? Date(timeIntervalSince1970: TimeInterval(info.mtime)) : Date()
                                 st.activePermissions = info.permissions
                                 st.activePathName = normalized
@@ -393,19 +564,17 @@ public enum ExtendedArchiveDriver {
                             let st = Unmanaged<ExtractState>.fromOpaque(rawCtx).takeUnretainedValue()
                             do {
                                 try st.controller?.checkpoint()
-                                guard let targetURL = st.activeTargetURL else { return -1 }
-                                let fm = FileManager.default
-
+                                guard let targetURL = st.activeTargetURL, let stage = st.activeStage,
+                                      let handle = st.activeFileHandle else { return -1 }
+                                let stagedFile = stage.appendingPathComponent("payload")
                                 if let chunkPtr, chunkLen > 0 {
-                                    if st.activeFileHandle == nil {
-                                        guard fm.createFile(atPath: targetURL.path, contents: nil) else {
-                                            throw BoltZipError.ioError("无法创建解压目标文件：\(targetURL.lastPathComponent)")
-                                        }
-                                        st.activeEntryCreated = true
-                                        st.activeFileHandle = try FileHandle(forWritingTo: targetURL)
+                                    if let expected = st.activeExpectedSize,
+                                       UInt64(chunkLen) > expected - st.activeEntryBytes {
+                                        throw BoltZipError.corruptedEntry(entry: st.activePathName, detail: "Decoded size exceeds the declared entry size")
                                     }
                                     let buffer = UnsafeBufferPointer(start: chunkPtr, count: chunkLen)
-                                    try st.activeFileHandle?.write(contentsOf: buffer)
+                                    try handle.write(contentsOf: buffer)
+                                    st.activeEntryBytes += UInt64(chunkLen)
                                     st.processedBytes += UInt64(chunkLen)
 
                                     let now = CFAbsoluteTimeGetCurrent()
@@ -423,24 +592,20 @@ public enum ExtendedArchiveDriver {
                                     }
                                     return 0
                                 } else {
-                                    // End of entry: ensure zero-byte regular files are created, then close & set metadata
-                                    if !st.activeEntryCreated {
-                                        guard fm.createFile(atPath: targetURL.path, contents: nil) else {
-                                            throw BoltZipError.ioError("无法创建解压目标文件：\(targetURL.lastPathComponent)")
-                                        }
-                                        st.activeEntryCreated = true
+                                    if let expected = st.activeExpectedSize, expected != st.activeEntryBytes {
+                                        throw BoltZipError.corruptedEntry(entry: st.activePathName, detail: "Decoded size does not match the declared entry size")
                                     }
-                                    try st.activeFileHandle?.close()
+                                    try handle.close()
                                     st.activeFileHandle = nil
-
                                     let attrs: [FileAttributeKey: Any] = [
                                         .modificationDate: st.activeModDate,
                                         .posixPermissions: NSNumber(value: st.activePermissions)
                                     ]
-                                    try? fm.setAttributes(attrs, ofItemAtPath: targetURL.path)
-
-                                    st.activeTargetURL = nil
-                                    st.activeEntryCreated = false
+                                    try? FileManager.default.setAttributes(attrs, ofItemAtPath: stagedFile.path)
+                                    try ArchiveExtractionDestination.commitExtractedItem(stagedFile, to: targetURL, under: st.destinationURL,
+                                                                              policy: st.overwritePolicy, protectedSourcePaths: st.protectedSourcePaths,
+                                                                              controller: st.controller)
+                                    st.cleanupActivePartialFile()
                                     return 0
                                 }
                             } catch {
@@ -475,6 +640,44 @@ public enum ExtendedArchiveDriver {
         format: ArchiveFormat,
         password: String? = nil
     ) throws -> IntegrityReport {
+        if format == .rar {
+            let start = Date()
+            do {
+                let rar = try openRAR(at: url, encoding: .auto, password: password)
+                if rar.needsSevenZip {
+                    return try SevenZipArchiveReader.testIntegrity(at: rar.sourceURL, entries: rar.entries, password: password,
+                                                                   format: .rar, archiveName: url.lastPathComponent)
+                }
+            } catch let error as BoltZipError {
+                switch error {
+                case .invalidArchive, .externalToolFailed, .unsupportedFormat:
+                    let failure = IntegrityEntryResult(path: url.lastPathComponent, status: .failed, detail: error.localizedDescription)
+                    return IntegrityReport(archiveName: url.lastPathComponent, totalEntries: 1, passedCount: 0, failedCount: 1,
+                                           skippedEncryptedCount: 0, elapsedSeconds: -start.timeIntervalSinceNow, results: [failure])
+                default: throw error
+                }
+            }
+        } else if format == .sevenZip {
+            let start = Date()
+            do {
+                let sevenZip = try openSevenZip(at: url, encoding: .auto, password: password)
+                if sevenZip.needsSevenZip {
+                    return try SevenZipArchiveReader.testIntegrity(
+                        at: sevenZip.sourceURL, entries: sevenZip.entries, password: password,
+                        format: .sevenZip, allowSplitVolumes: sevenZip.isSplitVolume,
+                        archiveName: url.lastPathComponent
+                    )
+                }
+            } catch let error as BoltZipError {
+                switch error {
+                case .invalidArchive, .externalToolFailed, .unsupportedFormat:
+                    let failure = IntegrityEntryResult(path: url.lastPathComponent, status: .failed, detail: error.localizedDescription)
+                    return IntegrityReport(archiveName: url.lastPathComponent, totalEntries: 1, passedCount: 0, failedCount: 1,
+                                           skippedEncryptedCount: 0, elapsedSeconds: -start.timeIntervalSinceNow, results: [failure])
+                default: throw error
+                }
+            }
+        }
         final class TestState {
             var results: [IntegrityEntryResult] = []
             var passed = 0
@@ -484,7 +687,7 @@ public enum ExtendedArchiveDriver {
 
         let start = CFAbsoluteTimeGetCurrent()
         let state = TestState()
-        let volumePaths = resolveVolumePaths(for: url, format: format)
+        let volumePaths = [url.path]
         var errBuf = [CChar](repeating: 0, count: 512)
 
         let rc: Int32 = withCStringArray(volumePaths) { cPaths, count in
@@ -502,13 +705,25 @@ public enum ExtendedArchiveDriver {
                             let detailStr = cDetail.map { String(cString: $0) } ?? ""
                             if statusCode == 0 {
                                 st.passed += 1
-                                st.results.append(IntegrityEntryResult(path: pathStr, status: .passed, detail: "流解码与校验通过"))
+                                st.results.append(IntegrityEntryResult(
+                                    path: pathStr,
+                                    status: .passed,
+                                    detail: BoltCoreLocalization.t("流解码与校验通过", "串流解碼與驗證通過", "Stream decode & verification passed", "ストリームデコード・検証に合格")
+                                ))
                             } else if statusCode == BOLT_LA_ERR_PASSWORD_REQUIRED {
                                 st.missingPw += 1
-                                st.results.append(IntegrityEntryResult(path: pathStr, status: .missingPassword, detail: "需要密码"))
+                                st.results.append(IntegrityEntryResult(
+                                    path: pathStr,
+                                    status: .missingPassword,
+                                    detail: BoltCoreLocalization.t("需要密码", "需要密碼", "Password required", "パスワードが必要です")
+                                ))
                             } else if statusCode == BOLT_LA_ERR_WRONG_PASSWORD {
                                 st.failed += 1
-                                st.results.append(IntegrityEntryResult(path: pathStr, status: .failed, detail: "密码错误，无法解密"))
+                                st.results.append(IntegrityEntryResult(
+                                    path: pathStr,
+                                    status: .failed,
+                                    detail: BoltCoreLocalization.t("密码错误，无法解密", "密碼錯誤，無法解密", "Incorrect password", "パスワードが正しくありません")
+                                ))
                             } else {
                                 st.failed += 1
                                 st.results.append(IntegrityEntryResult(path: pathStr, status: .failed, detail: detailStr))
@@ -530,7 +745,11 @@ public enum ExtendedArchiveDriver {
                 failedCount: 0,
                 skippedEncryptedCount: 1,
                 elapsedSeconds: CFAbsoluteTimeGetCurrent() - start,
-                results: [IntegrityEntryResult(path: url.lastPathComponent, status: .missingPassword, detail: "归档文件头已加密，需要密码")]
+                results: [IntegrityEntryResult(
+                    path: url.lastPathComponent,
+                    status: .missingPassword,
+                    detail: BoltCoreLocalization.t("归档文件头已加密，需要密码", "封存檔標頭已加密，需要密碼", "Archive header is encrypted; password required", "書庫ヘッダが暗号化されています（パスワードが必要）")
+                )]
             )
         }
         if rc != 0 && state.failed > 0 {
@@ -552,7 +771,13 @@ public enum ExtendedArchiveDriver {
             if rc == BOLT_LA_ERR_WRONG_PASSWORD {
                 throw BoltZipError.wrongPassword(url.lastPathComponent)
             }
-            let detail = errDetail.isEmpty ? "归档流读取或校验失败 (code \(rc))" : errDetail
+            let fallbackDetail = BoltCoreLocalization.t(
+                "归档流读取或校验失败 (code \(rc))",
+                "封存檔串流讀取或驗證失敗 (code \(rc))",
+                "Archive stream read or verification failed (code \(rc))",
+                "書庫ストリームの読み込みまたは検証に失敗しました (code \(rc))"
+            )
+            let detail = errDetail.isEmpty ? fallbackDetail : errDetail
             state.failed += 1
             state.results.append(IntegrityEntryResult(path: url.lastPathComponent, status: .failed, detail: detail))
             return IntegrityReport(
@@ -580,77 +805,20 @@ public enum ExtendedArchiveDriver {
     public static func create7z(
         from inputURLs: [URL],
         to outputURL: URL,
+        algorithm: CompressionAlgorithm = .xz,
+        level: Int? = nil,
         excludeMacJunk: Bool,
+        preserveSymlinks: Bool = true,
+        excludePatterns: [String] = [],
         controller: ArchiveTaskController? = nil,
         progress: (@Sendable (OperationProgress) -> Void)? = nil
     ) throws {
-        try controller?.checkpoint()
-        let fm = FileManager.default
-        let staging = fm.temporaryDirectory.appendingPathComponent("BoltZipStage-\(UUID().uuidString)")
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: staging) }
-
-        let items = try ZipWriter.collectInputItems(from: inputURLs, excludeMacJunk: excludeMacJunk)
-        let totalBytes = items.reduce(UInt64(0)) { $0 + $1.fileSize }
-        var stagedBytes: UInt64 = 0
-        var topLevelNames: [String] = []
-        var seenTop: Set<String> = []
-
-        for item in items {
-            try controller?.checkpoint()
-            let stageFrac = totalBytes > 0 ? Double(stagedBytes) / Double(totalBytes) : 0
-            progress?(OperationProgress(
-                fractionCompleted: stageFrac * 0.2,
-                currentItem: item.archivePath,
-                processedBytes: UInt64(Double(totalBytes) * stageFrac * 0.2),
-                totalBytes: totalBytes
-            ))
-
-            let clean = item.archivePath.hasSuffix("/") ? String(item.archivePath.dropLast()) : item.archivePath
-            let dest = staging.appendingPathComponent(clean)
-            if item.isDirectory {
-                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            } else if let src = item.fileURL {
-                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: src, to: dest)
-            }
-            stagedBytes += item.fileSize
-            if let first = clean.split(separator: "/").first.map(String.init), !seenTop.contains(first) {
-                seenTop.insert(first)
-                topLevelNames.append(first)
-            }
-        }
-
-        try controller?.checkpoint()
-        if fm.fileExists(atPath: outputURL.path) {
-            try fm.removeItem(at: outputURL)
-        }
-
-        var args = ["--format=7zip", "-cf", outputURL.path, "-C", staging.path]
-        args.append(contentsOf: topLevelNames.isEmpty ? ["."] : topLevelNames)
-        let outName = outputURL.lastPathComponent
-        let compressStart = CFAbsoluteTimeGetCurrent()
-        do {
-            _ = try runTar(arguments: args, controller: controller) {
-                let writtenBytes = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                let elapsed = CFAbsoluteTimeGetCurrent() - compressStart
-                let sizeFrac = totalBytes > 0 ? min(0.95, 0.2 + 0.75 * min(1.0, Double(writtenBytes) / Double(max(1, totalBytes / 2)))) : 0.0
-                let timeFrac = 0.2 + 0.72 * (1.0 - exp(-elapsed * 0.45))
-                let frac = min(0.95, max(sizeFrac, timeFrac))
-                let estProcessed = totalBytes > 0 ? UInt64(Double(totalBytes) * frac) : writtenBytes
-                progress?(OperationProgress(
-                    fractionCompleted: frac,
-                    currentItem: outName,
-                    processedBytes: estProcessed,
-                    totalBytes: totalBytes
-                ))
-            }
-        } catch {
-            try? fm.removeItem(at: outputURL)
-            throw error
-        }
-        progress?(OperationProgress(fractionCompleted: 1.0, currentItem: outName, processedBytes: totalBytes, totalBytes: totalBytes))
+        try SevenZipWriter.create(from: inputURLs, to: outputURL, algorithm: algorithm, level: level,
+                                  excludeMacJunk: excludeMacJunk, preserveSymlinks: preserveSymlinks,
+                                  excludePatterns: excludePatterns,
+                                  controller: controller, progress: progress)
     }
+
 
     /// Decodes `bsdtar` `safe_fprintf` octal escapes (`\350\213\217`) back into UTF-8/CJK paths.
     static func unescapeBsdtarPath(_ raw: String, encoding: FilenameEncodingOption = .auto) -> String {
@@ -766,7 +934,13 @@ public enum ExtendedArchiveDriver {
                 guard let base = buf.baseAddress else { return "" }
                 return String(cString: base).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            throw BoltZipError.externalToolFailed(msg.isEmpty ? "归档处理失败 (code \(code))" : msg)
+            let fallback = BoltCoreLocalization.t(
+                "归档处理失败 (code \(code))",
+                "封存檔處理失敗 (code \(code))",
+                "Archive processing failed (code \(code))",
+                "書庫処理に失敗しました (code \(code))"
+            )
+            throw BoltZipError.externalToolFailed(msg.isEmpty ? fallback : msg)
         }
     }
 
@@ -832,9 +1006,30 @@ public enum ExtendedArchiveDriver {
         }
         defer { ticker?.cancel() }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        final class PipeBuffer: @unchecked Sendable {
+            var data = Data()
+        }
+        let outBuffer = PipeBuffer()
+        let errBuffer = PipeBuffer()
+        let drainGroup = DispatchGroup()
+
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBuffer.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            drainGroup.leave()
+        }
+
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBuffer.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            drainGroup.leave()
+        }
+
+        drainGroup.wait()
         proc.waitUntilExit()
+
+        let outData = outBuffer.data
+        let errData = errBuffer.data
 
         if controller?.isCancelled == true {
             throw BoltZipError.cancelled
@@ -842,7 +1037,13 @@ public enum ExtendedArchiveDriver {
 
         if proc.terminationStatus != 0 {
             let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "tar failed"
-            throw BoltZipError.externalToolFailed(errMsg.isEmpty ? "归档处理失败 (code \(proc.terminationStatus))" : errMsg)
+            let fallback = BoltCoreLocalization.t(
+                "归档处理失败 (code \(proc.terminationStatus))",
+                "封存檔處理失敗 (code \(proc.terminationStatus))",
+                "Archive processing failed (code \(proc.terminationStatus))",
+                "書庫処理に失敗しました (code \(proc.terminationStatus))"
+            )
+            throw BoltZipError.externalToolFailed(errMsg.isEmpty ? fallback : errMsg)
         }
         return outData
     }
