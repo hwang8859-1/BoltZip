@@ -6,7 +6,7 @@
 
 兼容版原先仅回补了早期启动、HUD 布局和冷启动 URL 修复，未包含 1.0.2—1.0.6 的大部分新增能力。本轮以高版本当前代码为准同步核心、CLI、桌面交互、Finder 与配套测试，形成 0.9.4（build 13）候选版；macOS 12.0+、ARM/Intel 双架构及旧系统原生界面继续保留。
 
-本地开发分支为 `codex/legacy-feature-parity-20261201`，基于兼容版创建独立工作树。高版本开发分支、历史发布分支与远端均未改动。本轮未发布版本。
+本地开发分支为 `codex/legacy-feature-parity-20261201`，基于兼容版创建独立工作树。高版本功能代码和历史发布分支保持原样；发布阶段仅在活跃开发分支同步兼容版版本说明和下载入口。2026-12-02 根据用户授权进入正式发布流程。
 
 ## 二、功能差异与移植范围
 
@@ -80,6 +80,6 @@
 
 Intel 测试通过 `arch -x86_64 xcrun xctest <bundle>` 显式运行，避免宿主架构测试助手加载跨架构包。
 
-候选制品：`dist/BoltZip-0.9.4-macOS-universal.dmg`（13,070,130 字节）。SHA-256：`9b0f87738edbd66e426ff96f9002adf7f176933eab4aef7573a7a606a8bf761d`，同目录 `BoltZip-0.9.4-SHA256SUMS.txt` 可直接校验。代码已经按核心、7z/RAR、恢复、MCP、CLI、App、构建及文档主题本地提交；未推送、未发布。
+发布前候选制品已另存：`dist/BoltZip-0.9.4-candidate-20261201-macOS-universal.dmg`（13,070,130 字节）。SHA-256：`9b0f87738edbd66e426ff96f9002adf7f176933eab4aef7573a7a606a8bf761d`，同目录 `BoltZip-0.9.4-candidate-20261201-SHA256SUMS.txt` 可直接校验。代码已经按核心、7z/RAR、恢复、MCP、CLI、App、构建及文档主题本地提交。正式制品以 [GitHub v0.9.4 Release](https://github.com/hwang8859-1/BoltZip/releases/tag/v0.9.4) 及其 `BoltZip-0.9.4-SHA256SUMS.txt` 为准，重新从干净提交构建和验收。
 
 本机运行环境为 Apple Silicon 上的当前 macOS。编译可用性检查、Mach-O 最低系统版本检查及 Rosetta 验证不能替代 macOS 12/13 和真实 Intel 机器验收；该设备覆盖作为发布前验证事项保留。APK 签名/安装验证、分卷 7z 原地编辑和 ZIP 附加封装数据的可写支持沿用高版本既有边界。

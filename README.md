@@ -8,20 +8,20 @@
 
 ![macOS 12.0+](https://img.shields.io/badge/macOS-12.0%E2%80%9326%20(Universal)-0ea5e9?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.0-6366f1?style=flat-square)
-![Release v0.9.3](https://img.shields.io/badge/release-v0.9.3-facc15?style=flat-square)
+![Release v0.9.4](https://img.shields.io/badge/release-v0.9.4-facc15?style=flat-square)
 ![License MIT](https://img.shields.io/badge/license-MIT-34d399?style=flat-square)
 
 </div>
 
 ---
 
-**BoltZip v0.9.3** 是面向 **macOS 12 Monterey ~ macOS 26+（Universal：`arm64` + Intel `x86_64`）** 的开源长期兼容性分支（新特性主线 `main` 自 `v1.0.0` 起专攻 Apple Silicon + macOS 26+）。它融合了 Windows 经典压缩工具（7-Zip / WinZip / Bandizip）的高效交互与 macOS 原生体验（macOS 26+ 启用 **Liquid Glass 液态玻璃**，macOS 12–15 自动禁用玻璃效果并回退为原生纯色卡片），告别双击即全量解压一地的传统体验。
+**BoltZip v0.9.4** 是面向 **macOS 12 Monterey ~ macOS 26+（Universal：`arm64` + Intel `x86_64`）** 的开源长期兼容性分支（新特性主线 `main` 自 `v1.0.0` 起专攻 Apple Silicon + macOS 26+）。它融合了 Windows 经典压缩工具（7-Zip / WinZip / Bandizip）的高效交互与 macOS 原生体验（macOS 26+ 启用 **Liquid Glass 液态玻璃**，macOS 12–15 自动禁用玻璃效果并回退为原生纯色卡片），告别双击即全量解压一地的传统体验。
 
-## 兼容版 0.9.4 候选版（尚未发布）
+## 兼容版 0.9.4
 
 本分支已移植高版本 1.0.6 的当前功能与缺陷修复，保留 macOS 12+ 和 Universal 双架构。新增 7z 加密与分卷读写、非分卷 7z 编辑、ZIP/JAR/APK 文本编辑和文件替换、损坏 ZIP 恢复、单文件 Gzip/XZ、拖出与嵌套归档、应用内更新及 `boltzip mcp` 的 7 项工具。已同步解压覆盖、源卷保护、缺卷、密码重试及 CLI 参数溢出修复。
 
-移植范围与验证结果见 [兼容版差异分析](COMPATIBILITY_PARITY_20261201.md)。0.9.3 仍是已发布兼容版；0.9.4 须经本地验收后发布。构建候选包使用 `./Scripts/build_app.sh --app-only --no-register`，检查双架构使用 `./Scripts/verify_compatibility.sh`。
+移植范围与验证结果见 [兼容版差异分析](COMPATIBILITY_PARITY_20261201.md)。0.9.4 为当前兼容版本。构建本地应用使用 `./Scripts/build_app.sh --app-only --no-register`，检查双架构使用 `./Scripts/verify_compatibility.sh`。
 
 
 ## ✨ 核心特性
@@ -68,7 +68,7 @@ swift run -c release boltzip x release.zip ./out --mode smart
 
 ## 🧩 展示页面与开发者指引
 
-- **在线产品展示与下载页**：访问公网展示站 [**https://122.51.112.183/boltzip/**](https://122.51.112.183/boltzip/)，即可在线体验交互式界面模拟器、多语言切换、算法对比面板，并直接下载 `BoltZip v0.9.3 Universal` 安装包、源代码归档与 SHA-256 校验清单（仓库源码位于 [showcase/](showcase/)）。
+- **在线产品展示与下载页**：访问公网展示站 [**https://122.51.112.183/boltzip/**](https://122.51.112.183/boltzip/)，即可在线体验交互式界面模拟器、多语言切换、算法对比面板，并直接下载 `BoltZip v0.9.4 Universal` 安装包、源代码归档与 SHA-256 校验清单（仓库源码位于 [showcase/](showcase/)）。
 - **AI Agent 与二次开发指引**：请参阅 [AGENTS.md](AGENTS.md)，了解模块划分、加密/分卷协议不变量及代码贡献规范。
 - **版本更新记录**：请参阅 [CHANGELOG.md](CHANGELOG.md)。
 

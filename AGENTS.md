@@ -4,7 +4,7 @@ Welcome! This file gives human contributors and AI coding agents an accurate map
 
 ## 1. Project Overview
 
-**BoltZip (`legacy/macos-12`, 0.9.4 candidate)** targets **macOS 12.0+**, with **Universal `arm64` + `x86_64`** executables, native Liquid Glass on macOS 26+ and native non-glass controls on older systems. This candidate backports the current 1.0.6 features and fixes; the latest published compatibility release remains 0.9.3. See `COMPATIBILITY_PARITY_20261201.md` for scope and validation. The core, CLI, Finder extension and desktop workflows match the high-version branch subject to the same documented archive-format limitations.
+**BoltZip (`legacy/macos-12`, v0.9.4)** targets **macOS 12.0+**, with **Universal `arm64` + `x86_64`** executables, native Liquid Glass on macOS 26+ and native non-glass controls on older systems. This release backports the current 1.0.6 features and fixes; the current compatibility release is 0.9.4. See `COMPATIBILITY_PARITY_20261201.md` for scope and validation. The core, CLI, Finder extension and desktop workflows match the high-version branch subject to the same documented archive-format limitations.
 
 - **Repository**: `https://github.com/hwang8859-1/BoltZip.git`
 - **Branch Governance (Option A — One `dev-X.Y.Z` branch per release)**:

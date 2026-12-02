@@ -3,7 +3,7 @@
 All notable changes to **BoltZip** will be documented in this file.
 
 
-## [0.9.4 (legacy/macos-12)] - Unreleased
+## [0.9.4 (legacy/macos-12)] - 2026-12-02
 
 ### Added
 - Backport current 1.0.6 archive, desktop, CLI and seven-tool MCP functionality to macOS 12+ Universal ARM/Intel builds.

@@ -8,20 +8,20 @@
 
 ![macOS 12.0+](https://img.shields.io/badge/macOS-12.0%E2%80%9326%20(Universal)-0ea5e9?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.0-6366f1?style=flat-square)
-![Release v0.9.3](https://img.shields.io/badge/release-v0.9.3-facc15?style=flat-square)
+![Release v0.9.4](https://img.shields.io/badge/release-v0.9.4-facc15?style=flat-square)
 ![License MIT](https://img.shields.io/badge/license-MIT-34d399?style=flat-square)
 
 </div>
 
 ---
 
-**BoltZip v0.9.3** is the Universal compatibility release supporting **macOS 12 Monterey through macOS 26+ (Apple Silicon `arm64` & Intel `x86_64`)** (new development on `main` targets Apple Silicon + macOS 26+ exclusively). It pairs the productive, desktop-class archive workflows popularized by Windows tools (7-Zip, WinZip, Bandizip) with native macOS styling—enabling **Liquid Glass** on macOS 26+ while cleanly disabling glass effects on macOS 12–15—so you never have to extract an entire archive just to inspect or edit one file.
+**BoltZip v0.9.4** is the Universal compatibility release supporting **macOS 12 Monterey through macOS 26+ (Apple Silicon `arm64` & Intel `x86_64`)** (new development on `main` targets Apple Silicon + macOS 26+ exclusively). It pairs the productive, desktop-class archive workflows popularized by Windows tools (7-Zip, WinZip, Bandizip) with native macOS styling—enabling **Liquid Glass** on macOS 26+ while cleanly disabling glass effects on macOS 12–15—so you never have to extract an entire archive just to inspect or edit one file.
 
-## Compatibility 0.9.4 candidate (unreleased)
+## Compatibility 0.9.4
 
 This branch now includes the current 1.0.6 features and fixes while retaining macOS 12+ and Universal ARM/Intel support: encrypted and split 7z archives, non-split 7z editing, text editing and file replacement in ZIP/JAR/APK, damaged ZIP recovery, standalone Gzip/XZ, drag-out and nested archives, in-app updates, and the seven `boltzip mcp` tools. Extraction publication, source-volume protection, missing volumes, password retries, and CLI size overflow fixes are included.
 
-0.9.3 remains the published compatibility release. Build a candidate with `./Scripts/build_app.sh --app-only --no-register`, then run `./Scripts/verify_compatibility.sh`. See the [parity and validation report](COMPATIBILITY_PARITY_20261201.md).
+0.9.4 is the current compatibility release. Build locally with `./Scripts/build_app.sh --app-only --no-register`, then run `./Scripts/verify_compatibility.sh`. See the [parity and validation report](COMPATIBILITY_PARITY_20261201.md).
 
 
 ## ✨ Highlights
@@ -68,7 +68,7 @@ swift run -c release boltzip x release.zip ./out --mode smart
 
 ## 🧩 Interactive Showcase & Developer Docs
 
-- **Live Showcase & Download Page**: Visit [**https://122.51.112.183/boltzip/**](https://122.51.112.183/boltzip/) to explore the live interactive Windows-Zip UI simulator, multi-language switcher, codec benchmarks, and direct downloads for `BoltZip v0.9.3 Universal` & source archives (sources in [showcase/](showcase/)).
+- **Live Showcase & Download Page**: Visit [**https://122.51.112.183/boltzip/**](https://122.51.112.183/boltzip/) to explore the live interactive Windows-Zip UI simulator, multi-language switcher, codec benchmarks, and direct downloads for `BoltZip v0.9.4 Universal` & source archives (sources in [showcase/](showcase/)).
 - **Contributor & AI Agent Guide**: See [AGENTS.md](AGENTS.md) for architecture boundaries, static-linking details, and engineering invariants.
 - **Release History**: See [CHANGELOG.md](CHANGELOG.md).
 
