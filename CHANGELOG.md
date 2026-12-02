@@ -2,6 +2,18 @@
 
 All notable changes to **BoltZip** will be documented in this file.
 
+## [0.9.4 (`legacy/macos-12`)] - 2026-12-02
+
+### Added
+- Bring current 1.0.6 archive, desktop, Finder, CLI and seven-tool MCP capabilities to macOS 12+ Universal ARM/Intel builds: encrypted/split 7z, non-split 7z editing, ZIP/JAR/APK text editing and replacement, damaged ZIP recovery, standalone Gzip/XZ, streaming, symlinks, drag-out, nested archives and compatibility-track updates.
+
+### Fixed
+- Backport extraction publication and source-volume protection, keep-both collisions, missing-volume guards, password retries, encrypted ZIP replacement checks, recovery path validation, CLI split-size overflow and noninteractive password handling.
+- Retain native controls on older macOS, embed a Universal 7-Zip and Dock/Finder plug-ins, and verify both executable architectures and deployment targets.
+
+### Validation
+- 109 tests on ARM and 109 under Intel Rosetta, packaged CLI/MCP checks, Finder URL cold/warm-launch regression and mounted-DMG verification. Physical macOS 12/13 and Intel device coverage is not claimed.
+
 ## [1.0.6] - 2026-11-23
 
 ### Added
