@@ -79,11 +79,13 @@ struct ArchiveExtractionPlan {
     ) throws -> ArchiveExtractionPlan {
         var targetRoot = BoltArchiveEngine.resolveExtractDestination(listing: listing, options: options)
         let fm = FileManager.default
+        let usesSubfolder = targetRoot.standardizedFileURL.path != options.destinationURL.standardizedFileURL.path
 
-        if options.overwritePolicy == .rename,
-           targetRoot.standardizedFileURL != options.destinationURL.standardizedFileURL,
-           fm.fileExists(atPath: targetRoot.path) {
-            targetRoot = ArchiveExtractionDestination.uniqueNonCollidingURL(for: targetRoot, isDirectoryHint: true)
+        if usesSubfolder {
+            if options.overwritePolicy == .rename, (try? fm.attributesOfItem(atPath: targetRoot.path)) != nil {
+                targetRoot = ArchiveExtractionDestination.uniqueNonCollidingURL(for: targetRoot, isDirectoryHint: true)
+            }
+            try ArchiveExtractionDestination.assertNoSymlinkTraversal(at: targetRoot, under: options.destinationURL, includingTarget: true)
         }
         let entriesToExtract = filteredEntries(listing.entries, options: options)
         let protected = Set((sourceURLs + options.protectedArchiveURLs).map(ArchiveExtractionDestination.pathKey))
@@ -94,10 +96,12 @@ struct ArchiveExtractionPlan {
             }
         }
         try fm.createDirectory(at: targetRoot, withIntermediateDirectories: true)
+        if usesSubfolder {
+            try ArchiveExtractionDestination.assertNoSymlinkTraversal(at: targetRoot, under: options.destinationURL, includingTarget: true)
+        }
 
         var topLevelDirRenameMap: [String: String] = [:]
-        if options.overwritePolicy == .rename,
-           targetRoot.standardizedFileURL == options.destinationURL.standardizedFileURL {
+        if options.overwritePolicy == .rename, !usesSubfolder {
             var topLevelNames: Set<String> = []
             var directoryNames: Set<String> = []
             var directories: [String] = []

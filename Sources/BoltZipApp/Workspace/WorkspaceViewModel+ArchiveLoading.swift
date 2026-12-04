@@ -103,31 +103,13 @@ extension WorkspaceViewModel {
         }
     }
 
-    private nonisolated static func isRecoverableZipOpenFailure(_ error: any Error) -> Bool {
-        if let bz = error as? BoltZipError {
-            switch bz {
-            case .passwordRequired, .wrongPassword, .cancelled:
-                return false
-            default:
-                return true
-            }
-        }
-        if let opErr = error as? ArchiveOperationError {
-            switch opErr {
-            case .noRecoverableZipEntries:
-                return true
-            default:
-                break
-            }
-        }
-        let ns = error as NSError
-        if ns.domain == NSCocoaErrorDomain && (ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError) {
+    nonisolated static func isRecoverableZipOpenFailure(_ error: any Error) -> Bool {
+        switch error {
+        case BoltZipError.invalidArchive, BoltZipError.corruptedEntry, BoltZipError.missingSplitVolume:
+            return true
+        default:
             return false
         }
-        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) {
-            return false
-        }
-        return true
     }
 
     private nonisolated static func loadArchiveContents(

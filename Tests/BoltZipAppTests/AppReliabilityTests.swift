@@ -133,6 +133,12 @@ final class AppReliabilityTests: XCTestCase {
         XCTAssertFalse(ArchiveFormat.isZipLike(url: URL(fileURLWithPath: "test.7z")))
         XCTAssertFalse(ArchiveFormat.isZipLike(url: URL(fileURLWithPath: "test.rar")))
 
+        XCTAssertTrue(WorkspaceViewModel.isRecoverableZipOpenFailure(BoltZipError.invalidArchive("damaged header")))
+        XCTAssertTrue(WorkspaceViewModel.isRecoverableZipOpenFailure(BoltZipError.missingSplitVolume("test.z01")))
+        XCTAssertFalse(WorkspaceViewModel.isRecoverableZipOpenFailure(BoltZipError.ioError("permission denied")))
+        XCTAssertFalse(WorkspaceViewModel.isRecoverableZipOpenFailure(BoltZipError.wrongPassword("test.zip")))
+        XCTAssertFalse(WorkspaceViewModel.isRecoverableZipOpenFailure(NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)))
+
         for lang in [AppLanguage.zhHans, .zhHant, .en, .ja] {
             let l = L10n(language: lang)
             XCTAssertFalse(l.recoverZipMenuTitle.isEmpty)

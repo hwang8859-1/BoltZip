@@ -315,6 +315,29 @@ final class SevenZipVolumeTests: XCTestCase {
         XCTAssertEqual(try volumes.map { try Data(contentsOf: $0) }, originalVolumes)
     }
 
+    func testReplacingSplitSevenZipRetiresOldVolumesAndPreservesUnrelatedFiles() throws {
+        let payload = root.appendingPathComponent("payload.bin")
+        try pseudoRandomData(count: 140_000).write(to: payload)
+        let output = root.appendingPathComponent("backup.7z")
+        let options = CreateArchiveOptions(format: .sevenZip, algorithm: .store, splitVolumeSizeBytes: 65_536)
+        let previous = try BoltArchiveEngine.createArchive(from: [payload], to: output, options: options)
+        XCTAssertEqual(previous.count, 3)
+        let unrelated = output.appendingPathExtension("009")
+        let unrelatedBody = Data("unrelated".utf8)
+        try unrelatedBody.write(to: unrelated)
+        let replacement = Data("new payload".utf8)
+        try replacement.write(to: payload)
+
+        let newVolumes = try BoltArchiveEngine.createArchive(from: [payload], to: output, options: options)
+        XCTAssertEqual(newVolumes, Array(previous.prefix(1)))
+        for oldTail in previous.dropFirst() {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldTail.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBody)
+        XCTAssertEqual(try BoltArchiveEngine.readEntryData(archiveURL: newVolumes[0], entryPath: "payload.bin"), replacement)
+        XCTAssertTrue(try BoltArchiveEngine.testIntegrity(archiveURL: newVolumes[0]).isHealthy)
+    }
+
     func testCreateSplitSevenZipCodecsSingleVolumeNormalizationCancelAndHelper() throws {
         // 1. LZMA2 split creation & 7zz verification
         let folder = root.appendingPathComponent("lzma2_src", isDirectory: true)

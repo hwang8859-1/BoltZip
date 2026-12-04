@@ -27,10 +27,16 @@ enum SevenZipArchiveWriter {
             .appendingPathComponent(output.lastPathComponent)
         let canonicalBase = baseOutput.deletingLastPathComponent().resolvingSymlinksInPath()
             .appendingPathComponent(baseOutput.lastPathComponent)
+        let previousVolumes: [URL]
+        if splitSize != nil, let previous = try? SevenZipVolumeDiscovery.resolve(baseOutput.appendingPathExtension("001")) {
+            previousVolumes = previous.paths.map { URL(fileURLWithPath: $0) }
+        } else {
+            previousVolumes = []
+        }
         let items = try ArchiveInputCollector.collect(from: inputs, excludeMacJunk: options.excludeMacJunk,
                                                       preserveSymlinks: options.preserveSymlinks,
                                                       excludePatterns: options.excludePatterns,
-                                                      excluding: [output, canonicalOutput, baseOutput, canonicalBase],
+                                                      excluding: [output, canonicalOutput, baseOutput, canonicalBase] + previousVolumes,
                                                       controller: controller)
         try validatePaths(items)
         let total = try items.reduce(UInt64(0)) { try ArchiveByteCount.checkedSum($0, $1.fileSize) }
@@ -158,14 +164,15 @@ enum SevenZipArchiveWriter {
             let destinations = (1...stagedVolumes.count).map {
                 baseOutput.appendingPathExtension(SevenZipVolumeDiscovery.formatVolumeExtension($0))
             }
+            // Retire only volumes verified as part of the old archive. Move them aside in the same transaction.
+            let obsoleteVolumes = Array(previousVolumes.dropFirst(destinations.count))
             let inputKeys = Set(inputs.map(ArchiveExtractionDestination.pathKey))
-            for destination in destinations {
-                try ArchiveOutputTransaction.validate(destination)
+            for destination in destinations + obsoleteVolumes {
                 if inputKeys.contains(ArchiveExtractionDestination.pathKey(destination)) {
                     throw ArchiveOperationError.outputIsInput
                 }
             }
-            try ArchiveOutputTransaction.publish(stagedVolumes, to: destinations)
+            try ArchiveOutputTransaction.publish(stagedVolumes, to: destinations, removing: obsoleteVolumes)
             published = destinations
         } else {
             try ArchiveOutputTransaction.publish([archive], to: [output])

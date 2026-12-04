@@ -18,10 +18,11 @@ enum ArchiveOutputTransaction {
         return stage
     }
 
-    static func publish(_ staged: [URL], to destinations: [URL]) throws {
+    static func publish(_ staged: [URL], to destinations: [URL], removing obsoleteDestinations: [URL] = []) throws {
         precondition(staged.count == destinations.count)
-        for destination in destinations { try validate(destination) }
-        if staged.count == 1 {
+        let affectedDestinations = destinations + obsoleteDestinations
+        for destination in affectedDestinations { try validate(destination) }
+        if staged.count == 1, obsoleteDestinations.isEmpty {
             let status = staged[0].withUnsafeFileSystemRepresentation { source in
                 destinations[0].withUnsafeFileSystemRepresentation { target in
                     guard let source, let target else { return EINVAL }
@@ -36,7 +37,7 @@ enum ArchiveOutputTransaction {
         var backups: [(original: URL, backup: URL)] = []
         var published: [URL] = []
         do {
-            for destination in destinations {
+            for destination in affectedDestinations {
                 if (try? fm.attributesOfItem(atPath: destination.path)) != nil {
                     let backup = destination.deletingLastPathComponent().appendingPathComponent(".boltzip-previous-\(UUID().uuidString)")
                     try fm.moveItem(at: destination, to: backup)

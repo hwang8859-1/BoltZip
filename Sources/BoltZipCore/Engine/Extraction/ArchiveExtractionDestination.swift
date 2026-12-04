@@ -40,12 +40,14 @@ enum ArchiveExtractionDestination {
         return candidate
     }
 
-    static func assertNoSymlinkTraversal(at url: URL, under rootURL: URL) throws {
+    static func assertNoSymlinkTraversal(at url: URL, under rootURL: URL, includingTarget: Bool = false) throws {
         let fm = FileManager.default
-        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let root = rootURL.standardizedFileURL
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
 
-        var probe = url.deletingLastPathComponent()
-        while (try? fm.attributesOfItem(atPath: probe.path)) == nil && probe.path != "/" && probe.path != resolvedRoot.path {
+        var probe = (includingTarget ? url : url.deletingLastPathComponent()).standardizedFileURL
+        while (try? fm.attributesOfItem(atPath: probe.path)) == nil &&
+                probe.path != "/" && probe.path != root.path && probe.path != resolvedRoot.path {
             probe = probe.deletingLastPathComponent()
         }
         let resolvedAncestor = probe.resolvingSymlinksInPath().standardizedFileURL

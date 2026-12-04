@@ -176,7 +176,8 @@ struct ZipRecoverySheet: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(report.recoveredEntries) { entry in
+                    ForEach(report.recoveredEntries.indices, id: \.self) { index in
+                        let entry = report.recoveredEntries[index]
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                             Text(entry.path)

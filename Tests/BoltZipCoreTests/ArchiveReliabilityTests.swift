@@ -85,6 +85,41 @@ final class ArchiveReliabilityTests: XCTestCase {
         XCTAssertEqual(try volumes.map { try Data(contentsOf: $0) }, original)
     }
 
+    func testAutomaticExtractionFoldersStayWithinTheSelectedDirectory() throws {
+        let one = try source("one.txt")
+        let two = try source("two.txt")
+        let archive = root.appendingPathComponent("bundle.zip")
+        try BoltArchiveEngine.createArchive(from: [one, two], to: archive, options: .init())
+        let listing = try BoltArchiveEngine.inspect(archiveURL: archive)
+
+        let fm = FileManager.default
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        let otherDirectory = root.appendingPathComponent("other", isDirectory: true)
+        for directory in [destination, otherDirectory] {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let alias = destination.appendingPathComponent("bundle")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: otherDirectory)
+
+        for mode in [ExtractMode.smart, .subfolder] {
+            let options = ExtractOptions(destinationURL: destination, mode: mode, overwritePolicy: .overwrite)
+            XCTAssertThrowsError(try ArchiveExtractionPlan.prepare(listing: listing, options: options, sourceURLs: [archive])) { error in
+                guard case BoltZipError.pathTraversalDetected = error else { return XCTFail("\(error)") }
+            }
+        }
+        let rename = ExtractOptions(destinationURL: destination, mode: .smart, overwritePolicy: .rename)
+        let renamed = try ArchiveExtractionPlan.prepare(listing: listing, options: rename, sourceURLs: [archive])
+        XCTAssertEqual(renamed.targetRoot.lastPathComponent, "bundle (1)")
+
+        let explicit = ExtractOptions(destinationURL: alias, mode: .here)
+        let selected = try ArchiveExtractionPlan.prepare(listing: listing, options: explicit, sourceURLs: [archive])
+        XCTAssertEqual(selected.targetRoot, alias)
+
+        let newDirectory = ExtractOptions(destinationURL: destination.appendingPathComponent("new"), mode: .subfolder)
+        let created = try ArchiveExtractionPlan.prepare(listing: listing, options: newDirectory, sourceURLs: [archive])
+        XCTAssertTrue(fm.fileExists(atPath: created.targetRoot.path))
+    }
+
     func testPromisedDirectoryPreservesOriginalUntilReplacementIsReady() throws {
         let fm = FileManager.default
         let original = try source("finder/folder/original.txt")
@@ -303,9 +338,13 @@ final class ArchiveReliabilityTests: XCTestCase {
 
         let a = try source("old.z01", data: Data("old first".utf8))
         let b = try source("old.zip", data: Data("old last".utf8))
+        let obsolete = try source("old.z02", data: Data("old middle".utf8))
         let staged = try source("new", data: Data("new first".utf8))
-        XCTAssertThrowsError(try ArchiveOutputTransaction.publish([staged, root.appendingPathComponent("missing")], to: [a, b]))
+        XCTAssertThrowsError(try ArchiveOutputTransaction.publish(
+            [staged, root.appendingPathComponent("missing")], to: [a, b], removing: [obsolete]
+        ))
         XCTAssertEqual(try Data(contentsOf: a), Data("old first".utf8))
         XCTAssertEqual(try Data(contentsOf: b), Data("old last".utf8))
+        XCTAssertEqual(try Data(contentsOf: obsolete), Data("old middle".utf8))
     }
 }

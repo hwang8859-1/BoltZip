@@ -21,6 +21,26 @@ final class ZipVolumeAccessor: @unchecked Sendable {
         return (try? ZipReader(url: archiveURL).parseArchive(resolveNumberedVolume: false).totalDisks) != 1
     }
 
+    // Recovery without a central directory cannot determine how many source volumes existed.
+    static func mayBelongToSameVolumeSet(_ source: URL, _ destination: URL) -> Bool {
+        func hasVolumeSuffix(_ url: URL) -> Bool {
+            let ext = url.pathExtension.lowercased()
+            return ext.hasPrefix("z") && (Int(ext.dropFirst()) ?? 0) > 0
+        }
+
+        func matches(_ source: URL, _ destination: URL) -> Bool {
+            guard hasVolumeSuffix(destination) || (hasVolumeSuffix(source) && destination.pathExtension.lowercased() == "zip") else {
+                return false
+            }
+            let sourceStem = source.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
+            let outputStem = destination.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
+            return sourceStem == outputStem && ArchiveExtractionDestination.pathKey(source.deletingLastPathComponent()) ==
+                ArchiveExtractionDestination.pathKey(destination.deletingLastPathComponent())
+        }
+
+        return matches(source, destination) || matches(source.resolvingSymlinksInPath(), destination.resolvingSymlinksInPath())
+    }
+
     init(archiveURL: URL, resolveNumberedVolume: Bool = true) throws {
         // If opened via .z01/.z02, locate matching .zip central file
         let resolvedMain: URL

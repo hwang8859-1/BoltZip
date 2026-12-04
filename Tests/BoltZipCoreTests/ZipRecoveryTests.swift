@@ -130,6 +130,40 @@ final class ZipRecoveryTests: XCTestCase {
         XCTAssertTrue(try BoltArchiveEngine.testIntegrity(archiveURL: okOut, password: "correct").isHealthy)
     }
 
+    func testRecoveryRetainsSamePathRecordsInArchiveOrder() throws {
+        let first = root.appendingPathComponent("first.txt")
+        let second = root.appendingPathComponent("second.txt")
+        let firstBody = Data("earlier revision".utf8)
+        let secondBody = Data("later revision".utf8)
+        try firstBody.write(to: first)
+        try secondBody.write(to: second)
+        let original = root.appendingPathComponent("original.zip")
+        try BoltArchiveEngine.createArchive(from: [first, second], to: original, options: .init(algorithm: .store))
+
+        let reader = ZipReader(url: original)
+        let accessor = try ZipVolumeAccessor(archiveURL: original)
+        try accessor.configureVolumes(totalDisks: 1)
+        defer { accessor.closeAll() }
+        let source = root.appendingPathComponent("revisions.zip")
+        let sink = try ZipVolumeSink(outputURL: source, splitLimit: nil)
+        defer { sink.abortCleanup() }
+        let entries = try reader.parseArchive().records.map { record in
+            try ZipWriter.copyRawRecord(record, rawPathBytes: Data("report.txt".utf8), hasUTF8Flag: true,
+                                        reader: reader, accessor: accessor, sink: sink)
+        }
+        try ZipWriter.finishCentralDirectory(entries: entries, comment: "", sink: sink)
+        _ = try sink.finalizeAll()
+
+        let output = root.appendingPathComponent("recovered_revisions.zip")
+        let report = try BoltArchiveEngine.recoverZip(at: source, to: output)
+        XCTAssertEqual(report.totalScannedCount, 2)
+        XCTAssertEqual(report.recoveredEntries.map(\.path), ["report.txt", "report.txt"])
+        XCTAssertEqual(report.unrecoverableCount, 0)
+        let recovered = try BoltArchiveEngine.inspect(archiveURL: output)
+        XCTAssertEqual(recovered.entries.map(\.crc32), [CompressionCodec.crc32(firstBody), CompressionCodec.crc32(secondBody)])
+        XCTAssertTrue(try BoltArchiveEngine.testIntegrity(archiveURL: output).isHealthy)
+    }
+
     func testFallbackScanSkipsNestedStoredZipAndMissingSplitPartialRecovery() throws {
         // 1. Nested Store inner .zip must not produce duplicate inner entries when EOCD is missing
         let innerFile = root.appendingPathComponent("inside_inner.txt")
@@ -186,6 +220,15 @@ final class ZipRecoveryTests: XCTestCase {
         let firstSplit = splitZip.deletingPathExtension().appendingPathExtension("z01")
         try FileManager.default.removeItem(at: firstSplit)
 
+        let survivingParts = vols.filter { $0 != firstSplit }
+        let snapshots = try survivingParts.map { try Data(contentsOf: $0) }
+        for destination in survivingParts {
+            XCTAssertThrowsError(try BoltArchiveEngine.recoverZip(at: splitZip, to: destination)) { error in
+                guard case ArchiveOperationError.outputIsInput = error else { return XCTFail("\(error)") }
+            }
+        }
+        XCTAssertEqual(try survivingParts.map { try Data(contentsOf: $0) }, snapshots)
+
         let splitRecovered = root.appendingPathComponent("split_recovered.zip")
         let splitReport = try BoltArchiveEngine.recoverZip(at: splitZip, to: splitRecovered)
         XCTAssertEqual(splitReport.recoveredCount, 1)
@@ -193,5 +236,14 @@ final class ZipRecoveryTests: XCTestCase {
         XCTAssertEqual(splitReport.unrecoverableCount, 1)
         XCTAssertEqual(splitReport.unrecoverableEntries.first?.entryPath, "01_alpha.bin")
         XCTAssertEqual(try BoltArchiveEngine.readEntryData(archiveURL: splitRecovered, entryPath: "02_omega.bin"), bodyB)
+
+        // A missing central directory also leaves the exact part count unknown.
+        try Data().write(to: splitZip)
+        let survivingVolume = try XCTUnwrap(survivingParts.first { $0.pathExtension == "z02" })
+        let beforeFallback = try Data(contentsOf: survivingVolume)
+        XCTAssertThrowsError(try BoltArchiveEngine.recoverZip(at: splitZip, to: survivingVolume)) { error in
+            guard case ArchiveOperationError.outputIsInput = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(try Data(contentsOf: survivingVolume), beforeFallback)
     }
 }

@@ -37,9 +37,8 @@ extension BoltArchiveEngine {
         try controller?.checkpoint()
         try ArchiveOutputTransaction.validate(destinationURL)
 
-        let sourceProtected = (try? extractionSourceURLs(archiveURL: sourceURL, password: password)) ?? [sourceURL]
-        let protectedKeys = Set(sourceProtected.map(ArchiveExtractionDestination.pathKey))
-        if protectedKeys.contains(ArchiveExtractionDestination.pathKey(destinationURL)) {
+        let destinationKey = ArchiveExtractionDestination.pathKey(destinationURL)
+        if ArchiveExtractionDestination.pathKey(sourceURL) == destinationKey {
             throw ArchiveOperationError.outputIsInput
         }
 
@@ -54,6 +53,9 @@ extension BoltArchiveEngine {
             comment = parsed.comment
             totalDisks = parsed.totalDisks
         } else {
+            if ZipVolumeAccessor.mayBelongToSameVolumeSet(sourceURL, destinationURL) {
+                throw ArchiveOperationError.outputIsInput
+            }
             usedFallbackScan = true
             candidateRecords = try scanLocalFileHeaders(at: sourceURL, controller: controller)
         }
@@ -65,6 +67,9 @@ extension BoltArchiveEngine {
         let accessor = try ZipVolumeAccessor(archiveURL: sourceURL, resolveNumberedVolume: !usedFallbackScan)
         try accessor.configureVolumes(totalDisks: totalDisks, allowMissingParts: true)
         defer { accessor.closeAll() }
+        if accessor.volumeURLs.contains(where: { ArchiveExtractionDestination.pathKey($0) == destinationKey }) {
+            throw ArchiveOperationError.outputIsInput
+        }
 
         let fm = FileManager.default
         let stageDir = try ArchiveOutputTransaction.makeStage(for: destinationURL)
@@ -73,7 +78,6 @@ extension BoltArchiveEngine {
 
         var recoveredEntries: [ArchiveEntry] = []
         var unrecoverable: [ZipRecoveryFailure] = []
-        var seenPaths: Set<String> = []
         var recoveredSpans: [Range<UInt64>] = []
         var scannedCount = 0
         var cdEntries: [ZipWriter.CentralDirEntry] = []
@@ -102,9 +106,6 @@ extension BoltArchiveEngine {
             ))
 
             guard !entry.path.isEmpty else { continue }
-            if seenPaths.contains(entry.path) {
-                continue
-            }
             scannedCount += 1
 
             let cleanPathSegments = entry.path.split(separator: "/", omittingEmptySubsequences: true)
@@ -154,7 +155,6 @@ extension BoltArchiveEngine {
                     )
                     cdEntries.append(cd)
                     recoveredEntries.append(entry)
-                    seenPaths.insert(entry.path)
                     if let fallbackEndOffset {
                         recoveredSpans.append(record.localHeaderOffset..<fallbackEndOffset)
                     }
@@ -180,7 +180,6 @@ extension BoltArchiveEngine {
                 )
                 cdEntries.append(cd)
                 recoveredEntries.append(entry)
-                seenPaths.insert(entry.path)
                 if let fallbackEndOffset {
                     recoveredSpans.append(record.localHeaderOffset..<fallbackEndOffset)
                 }
